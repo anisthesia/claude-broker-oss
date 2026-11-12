@@ -10,7 +10,12 @@
 //
 //   --workers <file>      workers config (default $WORKERS_CONFIG, else ./workers-all.json)
 //   --db <broker.db>      read-only: adoption state, registered manifests and last activity per
-//                         namespace, for the rollout order (--all)
+//                         namespace, for the rollout order (--all). Default: DB_PATH from <repo>/.env
+//                         (relative to <repo>), else <repo>/broker.db when present; the header says which.
+//                         --no-db reads none.
+//   --repo <dir>          where that .env / broker.db default is looked up (default: this repo)
+//   --active-days <N>     with --all: report only namespaces with a message in the last N days (needs a
+//                         broker db); the rest are named on one line
 //   --claude-json <file>  Claude Code's user config (default ~/.claude.json), read-only: user- and
 //                         local-scope broker entries, which shadow .mcp.json
 //   --guide <file>        guide block text (default docs/agent-guides/broker-v3.md)
@@ -186,15 +191,44 @@ export function allTools(root = HERE) {
   return [...names].sort();
 }
 
-// Tools a role file mentions that the role's profile lacks: once the session has role=, those
-// calls return "not available to role". admin (null profile) sees everything.
+// Tools a role file tells the session to call that the role's profile lacks: once the session has
+// role=, those calls return "not available to role". admin (null profile) sees everything.
 // The v3 guide block itself is skipped: it names out-of-profile tools only to say they are missing.
+// Only a call form is a hit: the name followed by `(`, not preceded on its line by a prohibition
+// (Never / Do not / no / not available / lacks). A bare name, backticked or not, is a mention, and so is
+// any name inside a backticked comma-separated inventory (`send_message`, `read_messages(...)`, ...).
+// Descriptions are not hits either: in a non-orchestrator role file, a name whose sentence names the
+// orchestrator before it ("The orchestrator polls this channel via `get_latest_per_sender(...)`"),
+// and "the `x` broker tool ...". So "Never purge_channel", a plan body field ("risks,
+// open_questions}") and prose describing another role's polling are not hits.
+const PROHIBITION = /\b(?:never|do not|don't|no|not available|lacks)\b/i;
+// The match at i sits in a backticked span that is one item of a comma-separated run: `a`, `b(x)`, `c`.
+function inInventory(text, i) {
+  const lineStart = text.lastIndexOf("\n", i - 1) + 1, lineEnd = text.indexOf("\n", i);
+  const line = text.slice(lineStart, lineEnd < 0 ? text.length : lineEnd);
+  for (const span of line.matchAll(/`[^`\n]*`/g)) {
+    const a = lineStart + span.index, b = a + span[0].length;
+    if (i <= a || i >= b) continue;
+    return /`\s*,\s*$/.test(line.slice(0, span.index)) || /^\s*,\s*`/.test(line.slice(span.index + span[0].length));
+  }
+  return false;
+}
 export function toolsOutsideProfile(text, role, tools) {
   const profile = PROFILES[role];
   if (!profile) return [];
   const s = text.indexOf(START), e = text.indexOf(END);
   if (s >= 0 && e > s) text = text.slice(0, s) + text.slice(e + END.length);
-  return tools.filter((t) => !profile.includes(t) && new RegExp(`\\b${t}\\b`).test(text));
+  const isCall = (m) => {
+    const before = text.slice(Math.max(0, m.index - 2000), m.index);
+    const line = before.slice(before.lastIndexOf("\n") + 1);
+    if (PROHIBITION.test(line)) return false;
+    if (inInventory(text, m.index)) return false;
+    if (/^\s+(?:broker\s+|MCP\s+)?tool\b/i.test(text.slice(m.index + m[0].length))) return false;
+    const sentence = before.split(/[.!?](?=\s)|\n\s*\n/).pop();
+    return role === "orchestrator" || !/\borchestrator\b/i.test(sentence);
+  };
+  const called = (t) => [...text.matchAll(new RegExp(`\\b${t}\\s*\\(`, "g"))].some(isCall);
+  return tools.filter((t) => !profile.includes(t) && called(t));
 }
 
 // The watchdog's own identity derivation (--print-channels): role, as, inbox. Same call
@@ -317,7 +351,8 @@ export function unifiedDiff(file, before, after) {
 }
 
 // The human-readable report for one project; every line goes through maskSecrets.
-export function renderProject(plan, { roleNamespaces = [], adoption = null } = {}) {
+// adoptionKnown false (no broker db read): adoption is reported as unknown, never as NOT adopted.
+export function renderProject(plan, { roleNamespaces = [], adoption = null, adoptionKnown = true } = {}) {
   const L = [];
   L.push(`=== ${plan.ns}  ${plan.project}  (${plan.entries} workers-config entries)`);
   for (const m of plan.mcp) {
@@ -350,6 +385,7 @@ export function renderProject(plan, { roleNamespaces = [], adoption = null } = {
   }
   const headless = adoption?.adopted ? `adopted (adopt_namespace) — headless sessions already get role=`
     : roleNamespaces.includes(plan.ns) ? "in WATCHDOG_ROLE_NAMESPACES — headless sessions already get role="
+    : !adoptionKnown ? "adoption unknown (no --db)"
     : `NOT adopted — headless sessions stay v2 until adopt_namespace(${plan.ns}) (or WATCHDOG_ROLE_NAMESPACES) + restart of its workers`;
   L.push(`-- headless: ${headless}`);
   return maskSecrets(L.join("\n"));
@@ -394,6 +430,31 @@ export async function readBrokerDb(path, namespaces) {
   } finally { db.close(); }
 }
 
+// The broker DB to read when --db is not given: DB_PATH from <repo>/.env (a relative path resolves
+// against <repo>, not the cwd), else <repo>/broker.db when it exists. → { path, source } or { path: null }.
+export function defaultDbPath(repo = HERE) {
+  const envFile = join(repo, ".env");
+  if (existsSync(envFile)) {
+    for (const line of readFileSync(envFile, "utf8").split("\n")) {
+      const m = line.match(/^\s*(?:export\s+)?DB_PATH\s*=\s*(.*)$/);
+      if (!m) continue;
+      let v = m[1].trim();
+      v = /^(["']).*\1/.test(v) ? v.slice(1, v.indexOf(v[0], 1)) : v.replace(/\s+#.*$/, "");
+      if (v) return { path: resolve(repo, v), source: `DB_PATH in ${envFile}` };
+    }
+  }
+  const fallback = join(repo, "broker.db");
+  return existsSync(fallback) ? { path: fallback, source: `${fallback} (no DB_PATH in ${envFile})` } : { path: null };
+}
+
+// Namespaces with a message in the last `days` days (by last_activity) vs the rest.
+export function splitActive(namespaces, activity, days, now = Date.now()) {
+  const since = now - days * 86400000;
+  const active = [], idle = [];
+  for (const ns of namespaces) ((activity[ns]?.last_activity ?? 0) >= since ? active : idle).push(ns);
+  return { active, idle };
+}
+
 // Idle first (oldest last activity), mg and tally last whatever their activity.
 export function rolloutOrder(namespaces, activity = {}) {
   const t = (ns) => activity[ns]?.last_activity ?? 0;
@@ -409,9 +470,12 @@ async function main(argv) {
   const backupDir = resolve(flag("--backup-dir") ?? DEFAULT_BACKUP_DIR);
   const project = flag("--project");
   if (!project && !all) {
-    console.error("usage: node migrate-mcp-v3.mjs (--project <path> [--ns <ns>] | --all) [--apply [--with-guide] [--with-worktrees] [--backup-dir <dir>]] [--workers <file>] [--db <broker.db>] [--claude-json <file>] [--guide <file>]");
+    console.error("usage: node migrate-mcp-v3.mjs (--project <path> [--ns <ns>] | --all [--active-days <N>]) [--apply [--with-guide] [--with-worktrees] [--backup-dir <dir>]] [--workers <file>] [--db <broker.db> | --no-db] [--repo <dir>] [--claude-json <file>] [--guide <file>]");
     return 2;
   }
+  const activeDays = flag("--active-days");
+  if (activeDays !== undefined && !all) { console.error("--active-days only applies to --all"); return 2; }
+  if (activeDays !== undefined && !/^\d+$/.test(activeDays)) { console.error(`--active-days needs a whole number of days, got '${activeDays}'`); return 2; }
   if (all && apply) { console.error("--apply takes one --project at a time (rollout is per project)"); return 2; }
   if (withGuide && !apply) { console.error("--with-guide only means something with --apply (the dry run always shows the guide diff)"); return 2; }
   const workersPath = flag("--workers") ?? process.env.WORKERS_CONFIG ?? join(process.cwd(), "workers-all.json");
@@ -444,11 +508,22 @@ async function main(argv) {
     targets = [{ ns, entries: byNs.get(ns) ?? [], project: p }];
   }
 
-  const dbPath = flag("--db");
+  let dbPath = flag("--db"), dbSource = "--db";
+  if (!dbPath && !has("--no-db")) ({ path: dbPath, source: dbSource } = defaultDbPath(resolve(flag("--repo") ?? HERE)));
+  else if (!dbPath) dbSource = "--no-db";
+  if (dbPath && !existsSync(dbPath)) { console.error(`broker db not found: ${dbPath} (${dbSource})`); return 2; }
+  if (activeDays !== undefined && !dbPath) { console.error("--active-days needs a broker db (--db, or DB_PATH in the repo .env)"); return 2; }
   const activity = dbPath ? await readBrokerDb(dbPath, targets.map((t) => t.ns)) : {};
+  const dbLine = dbPath ? `${dbPath} (${dbSource === "--db" ? "--db" : `default: ${dbSource}`})`
+    : dbSource === "--no-db" ? "none (--no-db)" : "none (no --db, no DB_PATH in the repo .env, no broker.db)";
   const out = [];
   out.push(maskSecrets(`# migrate-mcp-v3 ${apply ? "APPLY" : "dry run"} — ${new Date().toISOString()}`));
-  out.push(`# workers config: ${workersPath}; claude config: ${claudeJson ? "read" : "not found"}; broker db: ${dbPath ?? "not given"}`);
+  out.push(`# workers config: ${workersPath}; claude config: ${claudeJson ? "read" : "not found"}; broker db: ${dbLine}`);
+  if (activeDays !== undefined) {
+    const { active, idle } = splitActive(targets.map((t) => t.ns), activity, Number(activeDays));
+    targets = targets.filter((t) => active.includes(t.ns));
+    out.push(`# --active-days ${activeDays}: skipped ${idle.length} namespace(s) with no message in the last ${activeDays} days: ${idle.join(", ") || "none"}`);
+  }
   const summary = [];
   for (const t of targets) {
     if (!t.project || !existsSync(t.project)) {
@@ -457,7 +532,7 @@ async function main(argv) {
       continue;
     }
     const plan = planProject({ project: t.project, ns: t.ns, entries: t.entries, guide, claudeJson, tools });
-    out.push(renderProject(plan, { roleNamespaces, adoption: activity[t.ns] }));
+    out.push(renderProject(plan, { roleNamespaces, adoption: activity[t.ns], adoptionKnown: !!dbPath }));
     if (apply) {
       out.push(`-- applied: ${applyPlan(plan, { withGuide, withWorktrees, backupDir }).join(", ") || "nothing to change"} (originals under ${backupDir})`);
       const skipped = skippedOutside(plan, { withWorktrees });
@@ -478,10 +553,12 @@ async function main(argv) {
       out.push(`${String(i + 1).padStart(2)}. ${ns.padEnd(6)} last activity ${a?.last_activity ? new Date(a.last_activity).toISOString() : "unknown"}; `
         + `.mcp.json changes ${changes}; interactive ${shadowed ? `${shadowed.scope}${shadowed.url && new URL(shadowed.url).searchParams.get("role") ? " (already role=)" : " (v2)"}` : "n/a"}; `
         + `tools outside profile ${outsideN}; manifest ${a ? (a.manifest_registered ? "registered" : "NOT registered") : existsSync(join(HERE, "schemas", "manifests", `${ns}.json`)) ? "file present" : "NO FILE"}; `
-        + `headless ${a?.adopted ? "adopted" : roleNamespaces.includes(ns) ? "WATCHDOG_ROLE_NAMESPACES" : "needs adopt_namespace"}`);
+        + `headless ${a?.adopted ? "adopted" : roleNamespaces.includes(ns) ? "WATCHDOG_ROLE_NAMESPACES" : !dbPath ? "adoption unknown (no --db)" : "needs adopt_namespace"}`);
     });
     const need = order.filter((ns) => !activity[ns]?.adopted && !roleNamespaces.includes(ns));
-    out.push("", `=== Namespaces whose headless sessions still connect without role= (adopt_namespace, or add to WATCHDOG_ROLE_NAMESPACES): ${need.join(", ") || "none"}`);
+    out.push("", dbPath
+      ? `=== Namespaces whose headless sessions still connect without role= (adopt_namespace, or add to WATCHDOG_ROLE_NAMESPACES): ${need.join(", ") || "none"}`
+      : `=== Adoption unknown (no --db) for the namespaces not in WATCHDOG_ROLE_NAMESPACES: ${need.join(", ") || "none"}`);
   }
   console.log(maskSecrets(out.join("\n")));
   return 0;

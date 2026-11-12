@@ -11,9 +11,9 @@
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 
-const BROKER_URL = process.env.BROKER_URL || "http://localhost:8080/mcp";
+const BROKER_URL = scratchBrokerUrl();
 const BASE_URL   = BROKER_URL.replace(/\/mcp\/?$/, "");
 const SECRET     = process.env.SHARED_SECRET || "";
 

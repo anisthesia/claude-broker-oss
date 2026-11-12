@@ -15,11 +15,11 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, existsSync, readFileS
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 
 const ROOT       = dirname(fileURLToPath(import.meta.url));
 const WATCHDOG   = join(ROOT, "watchdog.sh");
-const BROKER_URL = process.env.BROKER_URL || "http://localhost:8080/mcp";
+const BROKER_URL = scratchBrokerUrl();
 const BASE_URL   = BROKER_URL.replace(/\/mcp\/?$/, "");
 const SECRET     = process.env.SHARED_SECRET || "";
 const TAG        = Date.now().toString(36);

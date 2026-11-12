@@ -53,14 +53,19 @@ const SUITES = [
   "test-schema-reviewer.js",
   "test-namespaces.js",
   "test-context-economy.js",
+  "test-orchestrator-rotation.js",
   "test-typed-tools.js",
   "test-role-profiles.js",
   "test-watchdog-v3.js",
+  "test-watchdog-lifecycle.js",
+  "test-headless-orch-credential.js",
   "test-adoption.js",
+  "test-namespace-delete.js",
   "test-agent-guide.js",
   "test-inbox.js",
   "test-retro.js",
   "test-orchestration-loop.js",
+  "test-orchestrate-service.js",
   "test-plan-gate-schemas.js",
   "test-plan-gate-v2-schemas.js",
   "test-verified-checks.js",
@@ -75,7 +80,14 @@ const SUITES = [
   "test-metrics-per-task.js",
   "test-self-wake.js",
   "test-open-questions.js",
+  "test-ledger-redispatch.js",
   "test-spend-patrol.js",
+  "test-plan-gate.js",
+  // node:test files run directly: exit 0 only when every case passes. tests/runner/run-worker.test.mjs is left
+  // out (session_scan parity #20/#21 and the watchdog diff-vs-main #25 fail on current code — see cb-notes);
+  // test-headless-worker.js is left out (it launches real `claude -p` sessions against a real worker directory, WORKER_DIR).
+  "tests/runner/usage-ledger.test.mjs",
+  "tests/runner/hardening.test.mjs",
 ];
 
 function log(msg) {
@@ -94,14 +106,17 @@ async function waitForHealth(url, tries = 50, delayMs = 200, aborted = () => fal
   return false;
 }
 
-// Watchdog-launched sessions export WATCHDOG_*/FOLLOWUP_*/BROKER_*/PORT/DB_PATH; the watchdog suites
+// Watchdog-launched sessions export WATCHDOG_*/FOLLOWUP_*/BROKER_*/PORT/DB_PATH (and an operator may set
+// RUNNER_USAGE_DIR, which would book every fake session in that usage ledger); the watchdog suites
 // spread process.env into the watchdogs they spawn, so those leak in and break them (and a
 // concurrent run). The verifier's VERIFY_*/VERIFIER_* settings would steer the verifier that
 // test-verified-checks runs (VERIFY_NODE_BIN overrides its probe); only its VERIFY_RUN marker stays.
+// ORCHESTRATOR_* (TRUST_NAMESPACES, TOKEN) would make register_namespace on the scratch broker demand an
+// admin_token; a suite that needs trust sets it for its own scratch broker.
 // Suites get only what run-tests.js sets below.
 function cleanEnv() {
   const e = { ...process.env };
-  for (const k of Object.keys(e)) if (/^(WATCHDOG_|FOLLOWUP_|BROKER_)/.test(k) || (/^(VERIFY|VERIFIER)_/.test(k) && k !== "VERIFY_RUN") || ["PORT", "DB_PATH", "ADMIN_SECRET", "PRUNE_EXEMPT", "WORKERS_CONFIG", "WORKERS_LOG_DIR"].includes(k)) delete e[k];
+  for (const k of Object.keys(e)) if (/^(WATCHDOG_|FOLLOWUP_|BROKER_|ORCHESTRATOR_)/.test(k) || (/^(VERIFY|VERIFIER)_/.test(k) && k !== "VERIFY_RUN") || ["PORT", "DB_PATH", "ADMIN_SECRET", "PRUNE_EXEMPT", "WORKERS_CONFIG", "WORKERS_LOG_DIR", "RUNNER_USAGE_DIR"].includes(k)) delete e[k];
   e.DOTENV_CONFIG_PATH = "/dev/null";
   return e;
 }

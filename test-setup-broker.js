@@ -13,9 +13,9 @@ import { createHash } from "crypto";
 import { allTools, toolsOutsideProfile } from "./migrate-mcp-v3.mjs";
 import Ajv from "ajv";
 import { notesJudgmentGuard } from "./test-notes-judgment.js";
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 
-const BROKER_URL = process.env.BROKER_URL || "http://localhost:8080/mcp";
+const BROKER_URL = scratchBrokerUrl();
 const SECRET     = process.env.SHARED_SECRET || "";
 
 let passed = 0;
@@ -795,7 +795,7 @@ function setupV3Templates() {
 // --judge full|hold and --retro: role files, the orchestrator's extra lines, workers.json entries, and a
 // default run that has none of them. The cb render is held against workers/{judge,retro}/CLAUDE.md so
 // an edit to either cb role file fails here until the setup.js template follows.
-const DEFAULT_ROLES_SHA = "9da5b6ca8e480da9"; // roles/ of the default ab render, normalized as in judgeRetroTemplates
+const DEFAULT_ROLES_SHA = "aeec576ae3d4ed12"; // roles/ of the default ab render (orchestrator wait/rotation section 2026-11-08), normalized as in judgeRetroTemplates
 function judgeRetroTemplates({ T, env, tools, outside, NOT_IN_ORCH }) {
   const kdir = join(T, "jr-knowledge");
   mkdirSync(kdir, { recursive: true });

@@ -57,6 +57,15 @@
         },
         "rotation_recommended": {
           "type": "boolean"
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Session launch time, ISO 8601 UTC. Sent only with cost_since_start."
+        },
+        "ledger_worker": {
+          "type": "string",
+          "description": "The WORKER_AS name the cost ledger uses. Sent only when it differs from the heartbeat sender."
         }
       }
     },

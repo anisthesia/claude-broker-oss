@@ -5,9 +5,9 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { readFileSync } from "fs";
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 
-const BROKER_URL = process.env.BROKER_URL || "http://localhost:8080/mcp";
+const BROKER_URL = scratchBrokerUrl();
 const SECRET     = process.env.SHARED_SECRET || "";
 const RUN_TAG    = Date.now().toString(36);
 
@@ -498,6 +498,24 @@ async function testStatus(client) {
   };
   t = await send(client, ch, resultNoConsent);
   expect(/Sent #/.test(t) && !/WARN/.test(t), "status: type:result without consent_basis → accepted (optional)", t);
+
+  // 4a. type:result with the optional pilot body.brain block → accepted, no warn
+  const resultBrain = {
+    type: "result",
+    task_id: "cb-2026-06-19-st-r03b",
+    from: "protocol-qa",
+    to: "orchestrator",
+    subject: "done",
+    summary: "PASS — something",
+    body: { brain: { recalled: 3, used: true, remembered: 1 } },
+  };
+  t = await send(client, ch, resultBrain);
+  expect(/Sent #/.test(t) && !/WARN/.test(t), "status: type:result with body.brain {recalled,used,remembered} → accepted, no warn", t);
+
+  // 4b. the same result without body.brain → still accepted (the block is optional)
+  const resultNoBrain = { ...resultBrain, task_id: "cb-2026-06-19-st-r03c", body: {} };
+  t = await send(client, ch, resultNoBrain);
+  expect(/Sent #/.test(t) && !/WARN/.test(t), "status: type:result without body.brain → accepted (optional)", t);
 
   // 5. type:result with commits but no affected_files → warn (v1.1 conditional)
   const resultNoAffected = {

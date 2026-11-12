@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Reviewer inbox envelope",
-  "description": "Messages dispatched into the reviewer inbox (<ns>-reviewer). Reviewers only receive review tasks with a base/head/checklist body — question, note, and rotate types are not used for reviewers.",
+  "description": "Messages dispatched into the reviewer inbox (<ns>-reviewer). Reviewers only receive review tasks with a base/head/checklist body — question, note, and rotate types are not used for reviewers. Also accepts the standard dispatch_task fields (scope, acceptance_criteria, constraints, background, result_template, refs, plan_required) so a typed dispatch_task reaches the reviewer; body stays strict.",
   "type": "object",
   "required": ["type", "task_id", "from", "to", "subject", "body"],
   "properties": {
@@ -72,6 +72,40 @@
         "additionalProperties": false
       },
       "description": "Optional: executable checks with pass conditions."
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["small", "medium", "large"],
+      "description": "Optional: complexity hint (dispatch_task scope; the cb manifest requires it on typed dispatches)."
+    },
+    "acceptance_criteria": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional: deliverables the reviewer confirms (the cb manifest requires it on typed dispatches)."
+    },
+    "constraints": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional: per-task do-NOT rules."
+    },
+    "background": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional: deeper context — prior decisions, related tasks."
+    },
+    "result_template": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Optional: skeleton for the result body."
+    },
+    "refs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional: references (commits, message ids, paths)."
+    },
+    "plan_required": {
+      "type": "boolean",
+      "description": "Optional: plan gate flag, written only when dispatch_task is given it."
     }
   },
   "additionalProperties": false

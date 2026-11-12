@@ -75,6 +75,10 @@
             "null"
           ]
         },
+        "last_action": {
+          "type": "string",
+          "description": "Free-text last action. Sent by in-session heartbeats (tally/ca role files); the base heartbeat accepts it. Not sent by watchdog.sh, whose activity is {state[,exit_code]}."
+        },
         "state": {
           "enum": [
             "working",

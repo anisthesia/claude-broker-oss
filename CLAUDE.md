@@ -206,6 +206,8 @@ open_questions(prefix="<ns>-")
 ```
 The orchestrator profile adds `dispatch_task`, `open_questions`, `list_workers`, `start_worker`, `stop_worker`,
 `get_latest_heartbeats`, `sprint_summary`, `sprint_file_conflicts`, `get_latest_per_sender`, `list_channels`.
+An interactive orchestrator waits with `runner/orchestrator-watch.sh <ns>` in the background (wakes only on a decision),
+and `hooks/orchestrator-rotation.mjs` tells it to hand off at 150k (docs/protocol-v3.md "Orchestrator rotation").
 It also has `purge_channel`, but purge only after `AskUserQuestion` (a PRUNE_EXEMPT channel additionally needs
 `force` + `admin_token`). Anything it lacks (`register_channel_schema`, `register_namespace`, `adopt_namespace`) stays
 v2: an interactive orchestrator connected without `role=` keeps all 34 v2 tools and its existing instructions.

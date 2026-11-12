@@ -46,12 +46,36 @@ app.post("/mcp", async (req, res) => {
   }
 });
 
-const httpServer = app.listen(PORT, () => {
-  console.log(`[claude-broker] v${VERSION} listening on :${PORT}  auth:${SHARED_SECRET ? "on" : "OFF"}  prune:${PRUNE_MAX_AGE_MS / 3600000}h  exempt:[${PRUNE_EXEMPT.join(",")}]`);
-  console.log(`[claude-broker] dashboard: http://localhost:${PORT}/dashboard`);
+// Bind address (docs/SECURITY.md "Transport"). HOST unset → loopback only, on both families: 127.0.0.1
+// plus ::1 (best effort), so a client whose `localhost` resolves to ::1 first still connects. HOST set →
+// exactly that address (HOST=0.0.0.0 every IPv4 interface, HOST=:: every interface, IPv4 and IPv6, which is
+// what the broker did before HOST existed).
+const HOST = (process.env.HOST || "").trim();
+const servers = [];
+function listenOn(host, port, onReady, optional = false) {
+  const s = app.listen({ port, host }, () => onReady(s));
+  s.requestTimeout = 0; // Disable server-level request timeout: long-poll tools can legitimately take up to 300s.
+  if (optional) s.once("error", (e) => {
+    console.warn(`[claude-broker] not listening on ${host}:${port} (${e.code || e.message}) — IPv6 loopback skipped, IPv4 loopback only`);
+    const i = servers.indexOf(s); if (i >= 0) servers.splice(i, 1);
+  });
+  servers.push(s);
+  return s;
+}
+const fmtAddr = (a) => (a.family === "IPv6" || a.family === 6 ? `[${a.address}]:${a.port}` : `${a.address}:${a.port}`);
+listenOn(HOST || "127.0.0.1", PORT, (s) => {
+  const port = s.address().port;
+  const ready = () => {
+    const bound = servers.filter(x => x.listening).map(x => fmtAddr(x.address())).join(", ");
+    console.log(`[claude-broker] v${VERSION} listening on ${bound}  auth:${SHARED_SECRET ? "on" : "OFF"}  prune:${PRUNE_MAX_AGE_MS / 3600000}h  exempt:[${PRUNE_EXEMPT.join(",")}]`);
+    console.log(`[claude-broker] dashboard: http://localhost:${port}/dashboard`);
+  };
+  // Second loopback listener on the port actually bound (PORT=0 picks one), so both families share it.
+  if (!HOST) {
+    const v6 = listenOn("::1", port, ready, true);
+    v6.once("error", ready);
+  } else ready();
 });
-// Disable server-level request timeout: long-poll tools can legitimately take up to 300s.
-httpServer.requestTimeout = 0;
 
 adoptOrphanWatchdogs();
 
@@ -63,12 +87,15 @@ function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`[claude-broker] ${signal} received — shutting down`);
-  httpServer.close(() => {
+  let open = servers.length;
+  const done = () => {
+    if (--open > 0) return;
     try { db.pragma("wal_checkpoint(TRUNCATE)"); } catch { /* best effort */ }
     try { db.close(); } catch { /* already closed */ }
     console.log("[claude-broker] shutdown complete");
     process.exit(0);
-  });
+  };
+  for (const s of [...servers]) s.close(done);
   // Force-exit if connections don't drain in time.
   setTimeout(() => {
     console.warn("[claude-broker] forced exit after timeout");

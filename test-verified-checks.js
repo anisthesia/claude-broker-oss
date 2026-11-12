@@ -8,7 +8,7 @@
 //     orchestrator, does not replace its checks; one posted after the result does not count); worker=
 //     matches the DB sender, never the JSON 'from'
 //   - isolation: checks run in a detached scratch worktree at the commit, without the broker secret or
-//     WATCHDOG_* or credentials (ANTHROPIC_*, CLAUDE_CODE_*, GH_TOKEN, *_API_KEY, *_SECRET, *_TOKEN), on a non-8080 PORT; the scratch worktree is removed and the repo is left untouched
+//     WATCHDOG_* (incl. WATCHDOG_USAGE_DIR), RUNNER_* (RUNNER_USAGE_DIR) or credentials (ANTHROPIC_*, CLAUDE_CODE_*, GH_TOKEN, *_API_KEY, *_SECRET, *_TOKEN), on a non-8080 PORT; the scratch worktree is removed and the repo is left untouched
 //   - unknown sha (no worker/core in the repo yet) → ENV "commit" commit-missing (verified null, nothing run); a verified result is not re-run; POST /verifications needs auth
 //   - watchdog: verification is off by default and, with WATCHDOG_VERIFY_NAMESPACES, runs after a session
 //   - node selection: --node > VERIFY_NODE_BIN > probe (first candidate that loads better-sqlite3); the
@@ -21,7 +21,16 @@
 //     run; delete_message sender=orchestrator on a PRUNE_EXEMPT channel is refused; the interactive
 //     orchestrator shape (no role=, no as=, header only) dispatches and its result verifies
 //   - no-commit results: a PASS with commits:[] whose dispatch has checks is verified at the worker branch
-//     HEAD (worker/<sender>) and that sha is recorded; a FAIL/SKIP without commits is not a candidate
+//     HEAD (worker/<sender>) and that sha is recorded; a FAIL/SKIP without commits is not a candidate; a sender
+//     with no worker/<sender> branch at all (retro, judge) verifies at the repo HEAD with one SKIP "commit" row;
+//     POST /verifications takes SKIP (skip_reason ≤200 chars) and rejects unknown statuses; the verdict ignores
+//     SKIP rows (SKIP+PASS true, SKIP+FAIL false, SKIP+ENV null) and all-SKIP is unverified (null) but leaves
+//     only_open (a deliberate non-check), while SKIP+ENV and env-only stay listed
+//   - failing-suite tail: a FAIL check's stored tail names every run-tests.js suite that failed (summary line + first
+//     error line) even when they precede the last-N tail, within the 2000-char cap; failTail (imported) never exceeds
+//     its budget, even when a long node line leaves less than the header or the separator needs
+//   - orphan verifications: delete_message on a result and purge_channel take the channel's verification rows with
+//     them (others kept); the broker's startup sweep removes rows whose result message is gone, logs the count, is idempotent
 //   - plan gate: a PASS on a planned task with no approved plan gets one FAIL "plan-gate" check, its dispatch
 //     checks never run, and the ledger shows it failed
 //   - mixed-case channels (review-6 #1, port of the reviewer's /tmp/rv6/repro.mjs): a write as the orchestrator on
@@ -43,16 +52,24 @@
 //     dispatch (its tip or the branch's merge-base with it) is FAIL "branch" and nothing runs; a commit made after
 //     dispatch and merged to main before the verifier ran still verifies; a no-commit result at main's tip verifies;
 //     an ambiguous short sha is ENV commit-missing with a tail that says so
+//   - strict trust rule (d9fe71a): every namespace whose dispatches must verify is in the broker's ORCHESTRATOR_TRUST_NAMESPACES
+//     and its orchestrator sends carry X-Orchestrator-Token (the `send` helper); section 19 covers classifyEnv (12 cases), a
+//     manifest orchestrator (dx-orch), an uncredentialed namespace (one SKIP 'dispatch' row, 'no orchestrator credential'),
+//     --result-id re-verification of a verified result, and ENV retries (VERIFY_ENV_RETRY_S/MAX) on a second scratch broker
+//   - scratch reaping: after a pass, a fail and a timeout, no process whose argv names the scratch path survives,
+//     even one a check started in its own process group; a process outside the scratch path is left alone; a verifier
+//     SIGTERMed mid-check kills the check group and its strays and removes the scratch checkout on its way out
 
 import { spawn, spawnSync } from "child_process";
-import { mkdtempSync, writeFileSync, chmodSync, existsSync, readFileSync, rmSync, realpathSync } from "fs";
+import { mkdtempSync, writeFileSync, chmodSync, existsSync, readFileSync, rmSync, realpathSync, symlinkSync, mkdirSync } from "fs";
 import { createHash } from "crypto";
 import { startScratchBroker } from "./test-lib-broker.js";
+import "./test-lib/hermetic.js";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 
-const ROOT   = dirname(fileURLToPath(import.meta.url));
+const ROOT  = dirname(fileURLToPath(import.meta.url));
 const TAG    = Date.now().toString(36);
 const NS     = `tv${TAG}`;
 const STATUS = `${NS}-status`;
@@ -61,6 +78,7 @@ const SECRET = `verify-secret-${process.pid}-${TAG}`;
 // Orchestrator credential, enforced in NST only (the other namespaces above keep v2 behaviour).
 const NST = `tw${TAG}`;
 const NSR = `tr${TAG}`;   // second trust namespace, plan-gated: the mixed-case repro (section 13)
+const NSP = `tg${TAG}`;   // plan-gate namespace (section 11): a trust namespace, its orchestrator sends carry the credential
 const ORCH_TOKEN = `orch-${process.pid}-${TAG}`;
 // Verifier credential, enforced in NSV only (section 14).
 const NSV = `tx${TAG}`;
@@ -106,11 +124,15 @@ writeFileSync(stubWd, `#!/usr/bin/env bash\nenv > "${dir}/$1.env.tmp" && mv "${d
 chmodSync(stubWd, 0o755);
 writeFileSync(join(dir, "workers.json"), JSON.stringify([{ name: "vc-stub", ns: NSV, args: ["vc-stub"] }]));
 
+// Strict trust rule (core d9fe71a): only a namespace's credentialed orchestrator is trusted, so every namespace whose
+// dispatches must verify is listed here and its orchestrator sends carry X-Orchestrator-Token. NSU is deliberately absent.
+const TRUST_NS = [NST, NSR, NS, NSP, NSV];
+const isTrustCh = (ch) => TRUST_NS.includes(String(ch).split("-")[0].toLowerCase());
 let broker, PORT, BASE;
 async function startBroker() {
   const h = await startScratchBroker({ root: ROOT,
     env: (port) => cleanEnv({ PORT: String(port), DB_PATH: join(dir, "broker.db"), SHARED_SECRET: SECRET, ADMIN_SECRET: `${SECRET}-a`,
-      ORCHESTRATOR_TOKEN_SHA256: createHash("sha256").update(ORCH_TOKEN).digest("hex"), ORCHESTRATOR_TRUST_NAMESPACES: `${NST},${NSR}`,
+      ORCHESTRATOR_TOKEN_SHA256: createHash("sha256").update(ORCH_TOKEN).digest("hex"), ORCHESTRATOR_TRUST_NAMESPACES: TRUST_NS.join(","),
       VERIFIER_TOKEN_SHA256: createHash("sha256").update(VER_TOKEN).digest("hex"), VERIFIER_TRUST_NAMESPACES: NSV,
       VERIFIER_TOKEN: "verifier-token-in-broker-env", ORCHESTRATOR_TOKEN: "orch-token-in-broker-env",
       WATCHDOG_BIN: stubWd, WORKERS_CONFIG: join(dir, "workers.json"), WORKERS_LOG_DIR: join(dir, "logs"), WORKERS_TMUX_SESSION: "", TMUX_BIN: "", PRUNE_EXEMPT: `${NST}-notes` }) });
@@ -126,7 +148,7 @@ async function rest(method, path, body, headers = H) {
   let j = null; try { j = await r.json(); } catch {}
   return { status: r.status, body: j };
 }
-const send = async (channel, sender, obj) => (await rest("POST", "/messages", { channel, sender, content: obj })).body.id;
+const send = async (channel, sender, obj) => (await rest("POST", "/messages", { channel, sender, content: obj }, sender === "orchestrator" && isTrustCh(channel) ? { ...H, "X-Orchestrator-Token": ORCH_TOKEN } : H)).body.id;
 async function ledger() {
   const r = await fetch(`${BASE}/mcp`, { method: "POST", headers: { ...H, accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_task_ledger", arguments: { status_channel: STATUS } } }) });
@@ -146,8 +168,8 @@ async function mcp(name, args, { query = "", headers = {} } = {}) {
   return { text: rpc.result?.content?.[0]?.text ?? JSON.stringify(rpc.error), isError: !!rpc.result?.isError || !!rpc.error };
 }
 
-function verifier(extraArgs = [], env = {}) {
-  const r = spawnSync(process.execPath, [join(ROOT, "verify-result.mjs"), "--status-channel", STATUS, "--repo", repo, "--worker", "core", ...extraArgs],
+function verifier(extraArgs = [], env = {}, worker = "core") {
+  const r = spawnSync(process.execPath, [join(ROOT, "verify-result.mjs"), "--status-channel", STATUS, "--repo", repo, "--worker", worker, ...extraArgs],
     { env: cleanEnv({ BROKER_URL: BASE, BROKER_SECRET: SECRET, ...env }), encoding: "utf8", timeout: 120_000 });
   let json = null; try { json = JSON.parse(r.stdout.trim().split("\n").pop()); } catch {}
   return { code: r.status, json, err: r.stderr };
@@ -163,7 +185,7 @@ async function main() {
 
   // ── fixtures ──────────────────────────────────────────────────────────────
   const T = (s) => `${NS}-${s}`;
-  const envProbe = `test -z "\${BROKER_SECRET:-}" && test -z "\${SHARED_SECRET:-}" && test -z "\${WATCHDOG_NAMESPACE:-}" && test -z "\${ANTHROPIC_API_KEY:-}\${CLAUDE_CODE_OAUTH_TOKEN:-}\${GH_TOKEN:-}\${GITHUB_TOKEN:-}\${FOO_API_KEY:-}\${FOO_SECRET:-}\${FOO_TOKEN:-}" && test "\${KEEP_ME:-}" = kept && test -n "$PORT" && test "$PORT" != 8080 && test -n "$DB_PATH" && test "$(pwd -P)" != "${REPO_REAL}" && test "$(git rev-parse HEAD)" = "${SHA_OK}" && test -z "$(git symbolic-ref -q HEAD)"`;
+  const envProbe = `test -z "\${BROKER_SECRET:-}" && test -z "\${SHARED_SECRET:-}" && test -z "\${WATCHDOG_NAMESPACE:-}\${WATCHDOG_USAGE_DIR:-}\${RUNNER_USAGE_DIR:-}" && test -z "\${ANTHROPIC_API_KEY:-}\${CLAUDE_CODE_OAUTH_TOKEN:-}\${GH_TOKEN:-}\${GITHUB_TOKEN:-}\${FOO_API_KEY:-}\${FOO_SECRET:-}\${FOO_TOKEN:-}" && test "\${KEEP_ME:-}" = kept && test -n "$PORT" && test "$PORT" != 8080 && test -n "$DB_PATH" && test "$(pwd -P)" != "${REPO_REAL}" && test "$(git rev-parse HEAD)" = "${SHA_OK}" && test -z "$(git symbolic-ref -q HEAD)"`;
   await send(INBOX, "orchestrator", task(T("pass"), [
     { name: "test", run: "test -f ok.txt && echo all-good", pass_condition: "exit 0" },
     { name: "isolated", run: envProbe },
@@ -206,7 +228,7 @@ async function main() {
   expect((await rest("POST", "/verifications", { status_channel: STATUS, result_id: 999999, checks: [{ name: "x", status: "PASS" }] })).status === 404,
     "POST /verifications for a non-result id → 404");
   expect((await rest("POST", "/verifications", { status_channel: STATUS, result_id: rPass, checks: [{ name: "x", status: "OK" }] })).status === 400,
-    "POST /verifications with a status other than PASS|FAIL → 400");
+    "POST /verifications with a status other than PASS|FAIL|ENV|SKIP → 400");
   const plan = (await rest("GET", `/verifications/pending?status_channel=${STATUS}&worker=core`)).body;
   const ids = plan.candidates.map(c => c.task_id).sort();
   expect(JSON.stringify(ids) === JSON.stringify([T("badsha"), T("fail"), T("forged-body"), T("forged-later"), T("pass"), T("timeout")].sort()),
@@ -230,7 +252,7 @@ async function main() {
   console.log("\n2. verify-result.mjs");
   const wtBefore = g("worktree", "list", "--porcelain").stdout;
   const v = verifier([], { ANTHROPIC_API_KEY: "x", CLAUDE_CODE_OAUTH_TOKEN: "x", GH_TOKEN: "x", GITHUB_TOKEN: "x",
-    FOO_API_KEY: "x", FOO_SECRET: "x", FOO_TOKEN: "x", KEEP_ME: "kept" });
+    FOO_API_KEY: "x", FOO_SECRET: "x", FOO_TOKEN: "x", KEEP_ME: "kept", WATCHDOG_USAGE_DIR: "/tmp/fleet-usage", RUNNER_USAGE_DIR: "/tmp/runner-usage" });
   expect(v.code === 0, "verifier exits 0", v.err.slice(-1500));
   const by = Object.fromEntries((v.json?.verified || []).map(x => [x.task_id, x]));
   expect(by[T("pass")]?.verified === true, "pass: verified true", by[T("pass")]);
@@ -505,7 +527,7 @@ module.exports = class { close() {} };\n`);
   expect(marks2.length === 0, "no check from a worker-planted dispatch ran", marks2);
 
   // delete_message on a PRUNE_EXEMPT channel trusts sender=: reserved names need the credential too
-  const note = await send(TS("notes"), "orchestrator", { type: "decision", subject: "x" });
+  const note = (await rest("POST", "/messages", { channel: TS("notes"), sender: "orchestrator", content: { type: "decision", subject: "x" } })).body?.id;
   expect(note === undefined, "durable note as orchestrator without the header is refused at write");
   const nid = (await rest("POST", "/messages", { channel: TS("notes"), sender: "orchestrator", content: { type: "decision", subject: "x" } }, { ...H, ...ORCH_H })).body?.id;
   m = await mcp("delete_message", { channel: TS("notes"), id: nid, sender: "orchestrator" });
@@ -535,15 +557,129 @@ module.exports = class { close() {} };\n`);
   const rNoF = await send(STATUS, "core", { ...result(T("nocommit-fail"), SHA_OK), summary: "FAIL — could not", body: {} });
   const pendF = await rest("GET", `/verifications/pending?status_channel=${STATUS}&result_id=${rNoF}`);
   expect(pendF.status === 404 && !existsSync(join(marks, "nocommit-fail")), "a FAIL without commits is not a verifier candidate", pendF);
+  // A no-commit worker with no worker/<sender> branch at all (retro, judge) verifies at the repo HEAD, commit check SKIP.
+  const HEAD_NOW = g("rev-parse", "HEAD").stdout.trim();
+  expect(g("rev-parse", "--verify", "-q", "worker/retro").status !== 0, "fixture: no worker/retro branch");
+  await send(INBOX, "orchestrator", task(T("nocommit-nobranch"), [{ name: "test", run: "test -f ok.txt" }]));
+  const rNb = await send(STATUS, "retro", { ...result(T("nocommit-nobranch"), SHA_OK), from: "retro", body: { commits: [], no_commit_reason: "the retro never commits" } });
+  r = verifier(["--result-id", String(rNb)], {}, "retro");
+  const vNb = (await vs(T("nocommit-nobranch")))[0];
+  expect(r.code === 0 && vNb?.verified === true && vNb.sha === HEAD_NOW && !vNb.checks.some(c => c.status === "FAIL"),
+    "commits:[] from a sender with no worker/<sender> branch: verified at the repo HEAD, no FAIL commit", { code: r.code, err: r.err.slice(-400), vNb });
+  expect(vNb?.checks[0].name === "commit" && vNb.checks[0].status === "SKIP" && /no-commit worker, no worker\/retro branch/.test(vNb.checks[0].skip_reason ?? "")
+    && vNb.checks.filter(c => c.status === "SKIP").length === 1 && /no worker\/retro — verifying the repo HEAD/.test(r.err),
+    "the skipped commit check is one SKIP row with its skip_reason (+ verifier log)", { checks: vNb?.checks, err: r.err.slice(-400) });
+  expect(vNb?.checks.slice(1).every(c => c.status === "PASS" && !/commit: SKIP/.test(c.tail ?? "")), "the dispatch checks' tails no longer carry the SKIP note", vNb?.checks);
+  expect(JSON.stringify(row(await ledger(), T("nocommit-nobranch"))?.verification_skipped) === JSON.stringify(["commit"]),
+    "ledger: verified true with verification_skipped naming the SKIP row", row(await ledger(), T("nocommit-nobranch")));
+  // The same no-commit result from a sender whose branch exists still verifies at that branch's HEAD, not the repo HEAD.
+  g("branch", "worker/judge2", SHA_BASE);
+  await send(INBOX, "orchestrator", task(T("nocommit-branch"), [{ name: "test", run: "test -f ok.txt" }]));
+  const rBr = await send(STATUS, "judge2", { ...result(T("nocommit-branch"), SHA_OK), from: "judge2", body: { commits: [], no_commit_reason: "check only" } });
+  r = verifier(["--result-id", String(rBr)], {}, "judge2");
+  const vBr = (await vs(T("nocommit-branch")))[0];
+  expect(vBr?.verified === false && vBr.sha === SHA_BASE && !vBr.checks.some(c => /commit: SKIP/.test(c.tail ?? "")),
+    "commits:[] from a sender whose worker/<sender> exists: verified at that branch HEAD (ok.txt absent there → FAIL), no SKIP", { err: r.err.slice(-400), vBr });
+  g("branch", "-D", "worker/judge2");
+
+  // SKIP rows posted directly: accepted with skip_reason, ignored by the verdict; all-SKIP is not verified.
+  const post = (rid, checks) => rest("POST", "/verifications", { status_channel: STATUS, result_id: rid, checks });
+  const rSk = await send(STATUS, "core", result(T("skip-mix"), SHA_OK));
+  let p = await post(rSk, [{ name: "x", status: "SKIP", skip_reason: "r".repeat(201) }]);
+  expect(p.status === 400, "SKIP with a skip_reason over 200 chars → 400", p.body);
+  p = await post(rSk, [{ name: "x", status: "PASS", skip_reason: "not a skip" }]);
+  expect(p.status === 400, "skip_reason on a non-SKIP check → 400", p.body);
+  p = await post(rSk, [{ name: "x", status: "SKIPPED" }]);
+  expect(p.status === 400 && /PASS\|FAIL\|ENV\|SKIP/.test(p.body.error), "an unknown status is still rejected", p.body);
+  p = await post(rSk, [{ name: "commit", status: "SKIP", skip_reason: "no commit" }, { name: "test", status: "PASS", exit_code: 0 }]);
+  expect(p.status === 200 && p.body.verified === true && p.body.checks[0].skip_reason === "no commit", "SKIP + PASS → verified true (SKIP ignored), skip_reason echoed", p.body);
+  p = await post(rSk, [{ name: "commit", status: "SKIP" }, { name: "test", status: "FAIL", exit_code: 1 }]);
+  expect(p.status === 200 && p.body.verified === false && p.body.replaced?.verified === true, "SKIP + FAIL → verified false (a re-verify replaces the row)", p.body);
+  let rw = row(await ledger(), T("skip-mix"));
+  expect(rw?.state === "failed" && JSON.stringify(rw.verification_failed) === '["test"]' && JSON.stringify(rw.verification_skipped) === '["commit"]',
+    "ledger: SKIP + FAIL is failed, SKIP rows listed apart from the failures", rw);
+  p = await post(rSk, [{ name: "commit", status: "SKIP" }, { name: "test", status: "ENV", env_reason: "node-abi" }]);
+  expect(p.status === 200 && p.body.verified === null, "SKIP + ENV → verified null", p.body);
+  const hist = (await vs(T("skip-mix")))[0].history;
+  expect(hist.length === 2 && hist[1].checks[0].status === "SKIP" && hist[0].checks[0].skip_reason === "no commit", "history keeps SKIP rows and their skip_reason", hist);
+  const rAll = await send(STATUS, "core", result(T("skip-all"), SHA_OK));
+  p = await post(rAll, [{ name: "commit", status: "SKIP", skip_reason: "a" }, { name: "test", status: "SKIP", skip_reason: "b" }]);
+  expect(p.status === 200 && p.body.verified === null, "all-SKIP → verified null, never true", p.body);
+  expect((await vs(T("skip-all")))[0].verified === null, "GET /verifications: all-SKIP reads verified null");
+  rw = row(await ledger(), T("skip-all"));
+  expect(rw?.verified === null && rw.state === "done" && JSON.stringify(rw.verification_skipped) === '["commit","test"]' && !rw.verification_failed,
+    "ledger: all-SKIP keeps the worker's state, verified null, verification_skipped lists both", rw);
+  const open = JSON.parse((await mcp("get_task_ledger", { status_channel: STATUS, only_open: true })).text).tasks.map(t => t.task_id);
+  expect(!open.includes(T("skip-all")) && !open.includes(T("nocommit-nobranch")),
+    "only_open drops an all-SKIP PASS (a deliberate non-check, no re-verify needed) and a PASS+SKIP verified one", open);
+  expect(open.includes(T("skip-mix")), "only_open still lists SKIP+ENV (the ENV row needs a re-verify)", open);
+
+  // A failing run-tests.js check: the failed suite is early in a 45-line summary, so a last-N tail alone loses its name,
+  // and the output (~100K) outgrows the verifier's 64K buffer, so test-s02's own block is gone from it by the end.
+  const suites = Array.from({ length: 45 }, (_, i) => `test-s${String(i).padStart(2, "0")}.js`);
+  const rtOut = [
+    "[run-tests] scratch broker healthy at http://localhost:1/health",
+    ...suites.flatMap(n => n === "test-s02.js"
+      ? [`[run-tests] running ${n} ...`, "  ✓ fine", "  ✗ widget count is 3 (expected 4)", "    at check (test-s02.js:12)", ...Array(40).fill("  noise line"), "  passed: 9   failed: 1"]
+      : n === "test-s05.js" ? [`[run-tests] running ${n} ...`, "  ✓ fine", "  passed: 3   failed: 0"]
+      : [`[run-tests] running ${n} ...`, ...Array(30).fill(`  ✓ ${"padding ".repeat(8)}`), "  passed: 30   failed: 0"]),
+    "", "═".repeat(60), "[run-tests] summary",
+    ...suites.map(n => `  ${(n === "test-s02.js" ? "FAIL (exit 1)" : n === "test-s05.js" ? "FAIL (exit 2)" : "PASS").padEnd(12)} ${n}  (1.0s)`),
+    "═".repeat(60), "[run-tests] 45 suites: 43 PASS, 2 FAIL", "[run-tests] SUITE FAILURES"].join("\n");
+  writeFileSync(join(marks, "rt-out.txt"), rtOut + "\n");
+  await send(INBOX, "orchestrator", task(T("tail-fail"), [{ name: "test", run: `cat ${marks}/rt-out.txt; exit 1` }]));
+  const rTf = await send(STATUS, "core", result(T("tail-fail"), SHA_OK));
+  r = verifier(["--result-id", String(rTf)]);
+  const tf = (await vs(T("tail-fail")))[0]?.checks[0];
+  expect(tf?.status === "FAIL" && /FAIL \(exit 1\) test-s02\.js/.test(tf.tail) && /FAIL \(exit 2\) test-s05\.js/.test(tf.tail),
+    "an early failing suite's summary line survives in the stored tail (both failing suites named)", { err: r.err.slice(-400), tail: tf?.tail });
+  expect(/test-s02\.js: ✗ widget count is 3/.test(tf?.tail ?? "") && /\[run-tests\] SUITE FAILURES\s*$/.test(tf?.tail ?? "") && /^\[verify\] node: /.test(tf?.tail ?? ""),
+    "the suite's first error line is kept, ahead of the generic tail that still ends the output (node line first)", tf?.tail);
+  expect(tf && tf.tail.length <= 2000 && !/test-s10\.js/.test(tf.tail.split("[verify] output tail:")[0]), "the stored tail stays within the 2000-char cap and lists only failing suites up front", tf?.tail.length);
+  // A short failing output whose tail already shows the failures is stored as before (no extra section).
+  await send(INBOX, "orchestrator", task(T("tail-short"), [{ name: "test", run: "printf '  FAIL (exit 1) test-a.js  (1s)\\n[run-tests] SUITE FAILURES\\n'; exit 1" }]));
+  const rTs = await send(STATUS, "core", result(T("tail-short"), SHA_OK));
+  r = verifier(["--result-id", String(rTs)]);
+  const ts = (await vs(T("tail-short")))[0]?.checks[0];
+  expect(ts?.status === "FAIL" && /FAIL \(exit 1\) test-a\.js/.test(ts.tail) && !/failing suites \(from the whole output\)/.test(ts.tail),
+    "a failure already in the tail gets the plain tail", { err: r.err.slice(-400), tail: ts?.tail });
+  // failTail's budget is what the node line and suffix leave of TAIL_CHARS; a ~1950-char node line leaves less than
+  // the header plus separator. Near-budget markers, every budget from below zero up past the full output: never over.
+  const { failTail } = await import("./verify-result.mjs");
+  const ftOut = [...Array.from({ length: 40 }, (_, i) => `  FAIL (exit 1) test-f${String(i).padStart(2, "0")}.js  (1.0s)`),
+                 ...Array.from({ length: 30 }, (_, i) => `  tail line ${i}`)].join("\n");
+  const ftOver = [];
+  for (let c = -5; c <= 2100; c++) { const o = failTail(ftOut, new Map(), c); if (o.length > Math.max(c, 0)) ftOver.push([c, o.length]); }
+  expect(ftOver.length === 0, "failTail output never exceeds its budget, for any budget from -5 to 2100", ftOver.slice(0, 5));
+  const HDR = "[verify] failing suites (from the whole output):";
+  expect(failTail(ftOut, new Map(), HDR.length - 1) === ftOut.slice(-(HDR.length - 1)), "a budget below the header gets the plain tail");
+  const hdrOnly = failTail(ftOut, new Map(), HDR.length + 20); // no marker fits, nor separator + tail
+  expect(hdrOnly.startsWith(HDR) && !hdrOnly.includes("[verify] output tail:"), "a budget with no room for separator + tail gets the header alone", hdrOnly);
+
+  // IS_MAIN: run through a symlink (plain and with --preserve-symlinks-main) it still runs (usage error, exit 1);
+  // a same-named file that only imports it is not main and says so on stderr instead of a silent exit 0.
+  const mainDir = join(dir, "is-main"); mkdirSync(mainDir, { recursive: true });
+  const link = join(mainDir, "verify-result.mjs"); symlinkSync(join(ROOT, "verify-result.mjs"), link);
+  const runMain = (flags, file) => spawnSync(process.execPath, [...flags, file], { env: cleanEnv(), encoding: "utf8", timeout: 30_000 });
+  for (const flags of [[], ["--preserve-symlinks-main"]]) {
+    const rm = runMain(flags, link);
+    expect(rm.status === 1 && /usage: verify-result\.mjs/.test(rm.stderr), `run through a symlink${flags.length ? " with --preserve-symlinks-main" : ""} is main (usage error, exit 1)`, { code: rm.status, err: rm.stderr.slice(-300) });
+  }
+  const wrapDir = join(dir, "is-main-wrap"); mkdirSync(wrapDir, { recursive: true });
+  const wrap = join(wrapDir, "verify-result.mjs");
+  writeFileSync(wrap, `import ${JSON.stringify(pathToFileURL(join(ROOT, "verify-result.mjs")).href)};\n`);
+  const rWrap = runMain([], wrap);
+  expect(rWrap.status === 0 && /not running \(IS_MAIN false\)/.test(rWrap.stderr) && !/usage:/.test(rWrap.stderr),
+    "a same-named file that is not verify-result.mjs logs IS_MAIN false to stderr instead of exiting silently", { code: rWrap.status, err: rWrap.stderr.slice(-300) });
 
   // ── plan gate ─────────────────────────────────────────────────────────────
   console.log("\n11. plan gate: an unapproved planned task fails verification without running checks");
-  const NSP = `tg${TAG}`, PS = `${NSP}-status`, PIN = `${NSP}-core`;
+  const PS = `${NSP}-status`, PIN = `${NSP}-core`;
   const pw = [["orchestrator", "orchestrator"], ["core", "worker"]];
   m = await mcp("register_namespace", { manifest: JSON.stringify({ ns: NSP, version: "3.0", strict: false, plan_gate: true,
     workers: pw.map(([name, role]) => ({ name, inbox: `${NSP}-${name}`, role })),
     channels: [...pw.map(([name, role]) => ({ name: `${NSP}-${name}`, kind: role === "orchestrator" ? "orchestrator-inbox" : "worker-inbox", types: role === "orchestrator" ? ["question", "status"] : ["task", "plan-decision"] })),
-      { name: PS, kind: "status", types: ["result", "status", "question", "plan"] }] }) }, { query: `?role=admin&ns=${NSP}` });
+      { name: PS, kind: "status", types: ["result", "status", "question", "plan"] }] }), admin_token: `${SECRET}-a` }, { query: `?role=admin&ns=${NSP}` });
   expect(!m.isError, "plan-gated namespace registered", m.text);
   // gate-live marker: the namespace's first plan
   await send(PS, "core", { type: "plan", task_id: `${NSP}-other`, from: "core", to: "orchestrator", subject: "s", body: { approach: "a", steps: ["s"], files: {}, risks: [], open_questions: [] } });
@@ -560,7 +696,7 @@ module.exports = class { close() {} };\n`);
 
   // ── verifier hygiene ──────────────────────────────────────────────────────
   console.log("\n12. verifier hygiene: bad check commands, env failures, worker mismatch, broken strict schema");
-  const adm = { query: `?role=admin&ns=${NSP}` };
+  const adm = { query: `?role=admin&ns=${NSP}`, headers: ORCH_H };
   const dt = (id, run) => mcp("dispatch_task", { ns: NSP, to: "core", from: "orchestrator", task_id: `${NSP}-${id}`, subject: `hygiene ${id}`, body: "b", scope: "small",
     checks: [{ name: "test", run, pass_condition: "exit 0" }] }, adm);
   m = await dt("prose", "Run the tests and confirm all suites pass");
@@ -569,7 +705,7 @@ module.exports = class { close() {} };\n`);
   expect(m.isError && /does not parse as a shell command \(bash -n:/.test(m.text), "dispatch_task: a checks[].run that fails bash -n is refused", m.text);
   m = await dt("okrun", "node run-tests.js && git show HEAD --name-only");
   expect(!m.isError, "dispatch_task: a real command is accepted", m.text);
-  m = await mcp("send_message", { channel: PIN, sender: "orchestrator", content: JSON.stringify(task(`${NSP}-rawprose`, [{ name: "test", run: "all suites pass in the worktree." }])) });
+  m = await mcp("send_message", { channel: PIN, sender: "orchestrator", content: JSON.stringify(task(`${NSP}-rawprose`, [{ name: "test", run: "all suites pass in the worktree." }])) }, { headers: ORCH_H });
   expect(!m.isError && /WARN checks\[0\] 'test'\.run reads as prose.*will FAIL at verification/.test(m.text), "raw send_message of such a task lands with a warning", m.text);
 
   // env signatures, each judged on the check's full output
@@ -656,7 +792,7 @@ module.exports = class { close() {} };\n`);
   rmSync(sdir, { recursive: true, force: true });
 
   const hz = await rest("GET", "/health");
-  expect(hz.status === 200 && hz.body?.orchestrator_trust?.enabled === true && JSON.stringify(hz.body.orchestrator_trust.namespaces) === JSON.stringify([NST, NSR]),
+  expect(hz.status === 200 && hz.body?.orchestrator_trust?.enabled === true && JSON.stringify(hz.body.orchestrator_trust.namespaces) === JSON.stringify(TRUST_NS),
     "/health reports orchestrator_trust: {enabled: true, namespaces}", hz.body);
 
   // ── mixed-case channels (review-6 #1) ─────────────────────────────────────
@@ -1028,6 +1164,361 @@ exit 0
   sv = await stored("dt-ambiguous");
   expect(amb.status === 0 && sv?.verified === null && sv.checks[0].status === "ENV" && sv.checks[0].env_reason === "commit-missing"
     && sv.checks[0].tail.includes(`short sha ${SHORT} is ambiguous`) && !ran("dt-ambiguous"), "an ambiguous short sha: ENV (commit-missing, tail says ambiguous), nothing run", sv ?? amb.stderr.slice(-400));
+
+  // ── scratch reaping (cb-notes #189023) ────────────────────────────────────
+  console.log("\n17. scratch reaping: a process a check started in its own process group does not outlive the run");
+  // The leaker starts a detached (setsid: own group) grandchild whose argv names the scratch checkout, like a scratch
+  // broker's ".../verify-r<id>-XXXXXX/server.js", and records its pid. The group kill alone never reached these.
+  const leaker = join(dir, "leaker.cjs");
+  writeFileSync(leaker, `const c = require("child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", process.cwd() + "/leaked-broker.js"], { detached: true, stdio: "ignore" });\nrequire("fs").writeFileSync(process.argv[2], String(c.pid)); c.unref();\n`);
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  // Bystander: same shape of path, not this run's scratch dir; the reaper must leave it alone.
+  const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", join(tmpdir(), "verify-r0-notmine", "server.js")], { detached: true, stdio: "ignore" });
+  const leaks = ["pass", "fail", "timeout"];
+  await send(INBOX, "orchestrator", task(T("reap"), [
+    { name: "pass", run: `node ${leaker} ${marks}/leak-pass` },
+    { name: "fail", run: `node ${leaker} ${marks}/leak-fail; exit 1` },
+    { name: "timeout", run: `node ${leaker} ${marks}/leak-timeout; sleep 30`, timeout_s: 2 },
+  ]));
+  // No commits: verified at worker/core HEAD (section 16 moved main past SHA_OK, so citing it would be refused).
+  const reapRid = await send(STATUS, "core", { ...result(T("reap"), SHA_OK), body: { commits: [], no_commit_reason: "reap fixture" } });
+  const reapRun = verifier(["--result-id", String(reapRid)]);
+  const reapV = (await vs(T("reap")))[0];
+  expect(reapV?.checks.map(c => c.status).join(",") === "PASS,FAIL,FAIL" && reapV.checks[2].timed_out === true, "reap fixture: pass, fail and timeout checks ran", reapV ?? reapRun.err.slice(-400));
+  for (const k of leaks) {
+    const pid = Number(existsSync(join(marks, `leak-${k}`)) ? readFileSync(join(marks, `leak-${k}`), "utf8") : 0);
+    expect(pid > 0 && !alive(pid), `${k} check: its detached grandchild in the scratch dir is gone after the run`, { pid, alive: pid > 0 && alive(pid) });
+    if (pid > 0 && alive(pid)) try { process.kill(pid, "SIGKILL"); } catch {}
+  }
+  expect(/reaped 1 process\(es\) left running in /.test(reapRun.err), "the verifier logs what it reaped", reapRun.err.slice(-400));
+  expect(alive(bystander.pid), "a process outside this run's scratch path is not touched");
+
+  // The incident itself: launchd stopped the verifier mid-check; the detached check and its brokers lived on.
+  await send(INBOX, "orchestrator", task(T("reap-sig"), [{ name: "slow", run: `echo $$ > ${marks}/sig-shell; node ${leaker} ${marks}/leak-sig; sleep 60` }]));
+  const sigRid = await send(STATUS, "core", { ...result(T("reap-sig"), SHA_OK), body: { commits: [], no_commit_reason: "reap fixture" } });
+  const sv2 = spawn(process.execPath, [join(ROOT, "verify-result.mjs"), "--status-channel", STATUS, "--repo", repo, "--worker", "core", "--result-id", String(sigRid)],
+    { env: cleanEnv({ BROKER_URL: BASE, BROKER_SECRET: SECRET }), stdio: ["ignore", "ignore", "pipe"] });
+  let sigErr = ""; sv2.stderr.on("data", d => { sigErr += d; });
+  const sigExit = new Promise(r => sv2.on("exit", (code, signal) => r({ code, signal })));
+  for (let i = 0; i < 300 && !existsSync(join(marks, "leak-sig")); i++) await sleep(100);
+  const sigPid = Number(readFileSync(join(marks, "leak-sig"), "utf8")), shellPid = Number(readFileSync(join(marks, "sig-shell"), "utf8"));
+  sv2.kill("SIGTERM");
+  const ex = await sigExit;
+  await sleep(300);
+  const scratchDir = (sigErr.match(/exiting mid-verification: killed \d+ process\(es\) in (\S+), removing it/) || [])[1];
+  expect(ex.code === 143, "SIGTERM mid-check: the one-shot verifier exits 143 through its exit hook", { ex, err: sigErr.slice(-400) });
+  expect(!alive(shellPid) && !alive(sigPid), "SIGTERM mid-check: the check's group and its detached grandchild are gone", { shell: alive(shellPid), leak: alive(sigPid) });
+  expect(!!scratchDir && !existsSync(scratchDir), "SIGTERM mid-check: the scratch checkout is removed", { scratchDir, err: sigErr.slice(-400) });
+  for (const pid of [shellPid, sigPid]) if (alive(pid)) try { process.kill(pid, "SIGKILL"); } catch {}
+  try { process.kill(bystander.pid, "SIGKILL"); } catch {}
+
+  // ── 18. orphan verifications ──────────────────────────────────────────────
+  console.log("\n18. orphan verifications: a verification goes with its result message");
+  {
+    const odb = join(dir, "broker-orphans.db");
+    let olog = "";
+    const ostart = () => startScratchBroker({ root: ROOT, onData: d => { olog += d; },
+      env: (port) => cleanEnv({ PORT: String(port), DB_PATH: odb, SHARED_SECRET: SECRET, PRUNE_EXEMPT: "", WORKERS_CONFIG: "", WORKERS_TMUX_SESSION: "" }) });
+    let ob = await ostart();
+    const oreq = async (method, path, body) => {
+      const r = await fetch(`${ob.base}${path}`, { method, headers: H, ...(body && { body: JSON.stringify(body) }) });
+      let j = null; try { j = await r.json(); } catch {}
+      return { status: r.status, body: j };
+    };
+    const omcp = async (name, args) => {
+      const r = await fetch(`${ob.base}/mcp`, { method: "POST", headers: { ...H, accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+      const t = await r.text(); const line = t.split("\n").find(l => l.startsWith("data:"));
+      return JSON.parse(line ? line.slice(5) : t).result?.content?.[0]?.text;
+    };
+    const stop = async () => { ob.proc.kill("SIGTERM"); await new Promise(r => ob.proc.exitCode !== null ? r() : ob.proc.once("exit", r)); };
+    const OA = `orA${TAG}-status`, OB = `orB${TAG}-status`;
+    const res = async (ch, id) => (await oreq("POST", "/messages", { channel: ch, sender: "core", content: { type: "result", task_id: id, from: "core", to: "orchestrator",
+      subject: "s", summary: "PASS — x", body: { commits: [] } } })).body?.id;
+    const ver = async (ch, rid) => (await oreq("POST", "/verifications", { status_channel: ch, result_id: rid, checks: [{ name: "test", status: "PASS" }] })).status;
+    const a1 = await res(OA, "a1"), a2 = await res(OA, "a2"), b1 = await res(OB, "b1"), b2 = await res(OB, "b2");
+    const posted = [await ver(OA, a1), await ver(OA, a2), await ver(OB, b1), await ver(OB, b2)];
+    expect(posted.every(st => st >= 200 && st < 300), "4 verifications stored (2 per status channel)", posted);
+    const Database = (await import("better-sqlite3")).default;
+    const rows = () => { const d = new Database(odb, { readonly: true }); try { return d.prepare("SELECT status_channel AS ch, result_id AS rid FROM verifications ORDER BY result_id").all(); } finally { d.close(); } };
+    await omcp("delete_message", { channel: OA, id: a1 });
+    let r = rows();
+    expect(!r.some(x => x.rid === a1) && r.some(x => x.rid === a2), "delete_message on a result removes its verification; the channel's other one stays", r);
+    await omcp("purge_channel", { channel: OB });
+    r = rows();
+    expect(!r.some(x => x.ch === OB) && r.length === 1 && r[0].rid === a2, "purge_channel removes that channel's verifications; a surviving result's row elsewhere is kept", r);
+    // Orphans from before the trigger: a result id that never existed, a channel with no messages, and the surviving
+    // result's id on the wrong channel (the message exists, but not on that status channel).
+    await stop();
+    { const d = new Database(odb);
+      const ins = d.prepare("INSERT INTO verifications (status_channel, task_id, result_id, verified, checks, created_at) VALUES (?, ?, ?, 1, '[]', ?)");
+      ins.run(OA, "gone", 999999, Date.now()); ins.run(`orC${TAG}-status`, "gone", a2 + 1000, Date.now()); ins.run(OB, "a2-elsewhere", a2, Date.now());
+      d.close(); }
+    olog = "";
+    ob = await ostart();
+    r = rows();
+    expect(/\[claude-broker\] removed 3 orphan verifications/.test(olog), "startup sweep removes the 3 orphans and logs the count", olog.slice(-600));
+    expect(r.length === 1 && r[0].ch === OA && r[0].rid === a2, "startup sweep keeps the verification whose result still exists", r);
+    await stop();
+    olog = "";
+    ob = await ostart();
+    expect(!/orphan verifications/.test(olog) && rows().length === 1, "the sweep is idempotent: a clean restart removes and logs nothing", olog.slice(-600));
+    await stop();
+  }
+
+  // ── 19. strict trust rule, ENV classification, re-verification (core d9fe71a) ──
+  console.log("\n19. verifier trust: credential-bound orchestrators only, classifyEnv, ENV retries, re-verify");
+  {
+    // 19a. classifyEnv: the shell's exit status plus a probe decide; text a test prints itself never does.
+    const { classifyEnv } = await import("./verify-result.mjs");
+    const cdir = join(dir, "cenv"); mkdirSync(join(cdir, "packages", "core"), { recursive: true });
+    writeFileSync(join(cdir, "package.json"), JSON.stringify({ name: "acme-root", private: true }));
+    writeFileSync(join(cdir, "packages", "core", "package.json"), JSON.stringify({ name: "@acme/core" }));
+    const cenv = { PATH: process.env.PATH };
+    const cl = (run, out, code) => classifyEnv(run, out, code, cdir, cenv);
+    const eq = (label, got, want, detailRe) => expect((got?.reason ?? null) === want && (!detailRe || detailRe.test(got?.detail ?? "")), `classifyEnv: ${label} → ${want ?? "null (stays FAIL)"}`, got);
+    eq("missing first word", cl("nosuchcmd-zz", "bash: nosuchcmd-zz: command not found\n", 127), "command-not-found", /command not found: nosuchcmd-zz/);
+    eq("missing later command", cl("true && nosuchcmd-zz2", "bash: nosuchcmd-zz2: command not found\n", 127), "command-not-found", /nosuchcmd-zz2/);
+    eq("test printed the not-found line, exit 1", cl("echo 'bash: nosuchcmd-zz: command not found'; exit 1", "bash: nosuchcmd-zz: command not found\n", 1), null);
+    eq("printed not-found, exit 127, but the command exists", cl("echo 'bash: ls: command not found'; exit 127", "bash: ls: command not found\n", 127), null);
+    eq("a script calls a missing binary (not the check's own word)", cl("./s.sh", "./s.sh: line 2: nosuch-bin-zz: command not found\n", 127), null);
+    eq("missing interpreter path", cl("/opt/nope/bin/node x.js", "bash: /opt/nope/bin/node: No such file or directory\n", 127), "command-not-found", /interpreter or program missing: \/opt\/nope\/bin\/node/);
+    eq("bad shebang interpreter", cl("./s.sh", "bash: ./s.sh: /opt/nope/bin/python3: bad interpreter: No such file or directory\n", 126), "command-not-found", /interpreter missing: \/opt\/nope\/bin\/python3/);
+    eq("workspace package not installed", cl("node x.js", "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@acme/core' imported from /w/x.js\n", 1), "command-not-found", /workspace package not installed: @acme\/core/);
+    eq("external package not found", cl("node x.js", "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'lodash-zz' imported from /w/x.js\n", 1), null);
+    eq("the dispatch's own command line does not parse", cl("if then", "bash: -c: line 1: syntax error near unexpected token `then'\n", 2), "syntax-error");
+    eq("test printed a syntax-error line, exit 2, line parses", cl("echo 'bash: -c: line 1: syntax error'; exit 2", "bash: -c: line 1: syntax error\n", 2), null);
+    eq("plain failure", cl("false", "boom\n", 1), null);
+
+    // 19b. a second scratch broker: NSD is credential-bound (manifest orchestrator 'dx-orch' too), NSU is not listed.
+    // a commit made after every dispatch below (section 16 left main's tip dated in the past), on main as if merged
+    g("checkout", "-q", "main");
+    writeFileSync(join(repo, "ok.txt"), "ok\nsection 19\n");
+    g("add", "ok.txt"); g("commit", "-qm", "section 19 work");
+    const SHA19 = g("rev-parse", "HEAD").stdout.trim();
+    const tdb = join(dir, "broker-trust.db");
+    const NSD = `td${TAG}`, NSU = `tu${TAG}`, DS = `${NSD}-status`, DIN = `${NSD}-core`, US = `${NSU}-status`, UIN = `${NSU}-core`;
+    const tb = await startScratchBroker({ root: ROOT, env: (port) => cleanEnv({ PORT: String(port), DB_PATH: tdb, SHARED_SECRET: SECRET, ADMIN_SECRET: `${SECRET}-a`,
+      ORCHESTRATOR_TOKEN_SHA256: createHash("sha256").update(ORCH_TOKEN).digest("hex"), ORCHESTRATOR_TRUST_NAMESPACES: NSD,
+      VERIFY_ENV_RETRY_S: "0", VERIFY_ENV_RETRY_MAX: "2", PRUNE_EXEMPT: "", WORKERS_CONFIG: "", WORKERS_TMUX_SESSION: "" }) });
+    try {
+      const treq = async (method, path, body, headers = H) => {
+        const r = await fetch(`${tb.base}${path}`, { method, headers, ...(body && { body: JSON.stringify(body) }) });
+        let j = null; try { j = await r.json(); } catch {}
+        return { status: r.status, body: j };
+      };
+      const tmcp = async (name, args, query) => {
+        const r = await fetch(`${tb.base}/mcp${query}`, { method: "POST", headers: { ...H, accept: "application/json, text/event-stream" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+        const t = await r.text(); const line = t.split("\n").find(l => l.startsWith("data:"));
+        return JSON.parse(line ? line.slice(5) : t).result;
+      };
+      const tsend = (channel, sender, content, headers = H) => treq("POST", "/messages", { channel, sender, content }, headers);
+      const OH = { ...H, ...ORCH_H };
+      const tver = (ch, args = []) => {
+        const r = spawnSync(process.execPath, [join(ROOT, "verify-result.mjs"), "--status-channel", ch, "--repo", repo, "--worker", "core", ...args],
+          { env: cleanEnv({ BROKER_URL: tb.base, BROKER_SECRET: SECRET }), encoding: "utf8", timeout: 120_000 });
+        let json = null; try { json = JSON.parse(r.stdout.trim().split("\n").pop()); } catch {}
+        return { code: r.status, json, err: r.stderr };
+      };
+      const pending = async (ch, q = "") => (await treq("GET", `/verifications/pending?status_channel=${ch}${q}`)).body;
+      const vrow = async (ch, tid) => (await treq("GET", `/verifications?status_channel=${ch}&task_id=${tid}`)).body?.verifications?.[0];
+
+      const pw = [["orchestrator", "orchestrator"], ["dx-orch", "orchestrator"], ["core", "worker"]];
+      const reg = await tmcp("register_namespace", { manifest: JSON.stringify({ ns: NSD, version: "3.0", strict: false,
+        workers: pw.map(([name, role]) => ({ name, inbox: `${NSD}-${name}`, role })),
+        channels: [...pw.map(([name, role]) => ({ name: `${NSD}-${name}`, kind: role === "orchestrator" ? "orchestrator-inbox" : "worker-inbox", types: role === "orchestrator" ? ["question", "status"] : ["task", "plan-decision"] })),
+          { name: DS, kind: "status", types: ["result", "status", "question", "plan"] }] }), admin_token: `${SECRET}-a` }, `?role=admin&ns=${NSD}`);
+      expect(!reg?.isError, "trust namespace with a second manifest orchestrator (dx-orch) registered", reg?.content?.[0]?.text);
+
+      // the credential gates the name: dx-orch needs the header like 'orchestrator' does
+      const mk = (id, checks, from) => ({ type: "task", task_id: id, from, to: "core", subject: `s ${id}`, body: "b", checks });
+      const w = await tsend(DIN, "dx-orch", mk(`${NSD}-nohdr`, [{ name: "t", run: "true" }], "dx-orch"));
+      expect(w.status >= 400 && /X-Orchestrator-Token/.test(JSON.stringify(w.body)), "a write as dx-orch without the orchestrator credential is refused", w);
+
+      // trusted set = every orchestrator-role name of a trust namespace
+      await tsend(DIN, "dx-orch", mk(`${NSD}-dx`, [{ name: "t", run: `test -f ok.txt` }], "dx-orch"), OH);
+      const rDx = (await tsend(DS, "core", result(`${NSD}-dx`, SHA19))).body.id;
+      let pd = await pending(DS);
+      expect(JSON.stringify(pd.orchestrators) === JSON.stringify(["orchestrator", "dx-orch"]) && pd.orchestrator === "orchestrator"
+        && pd.candidates.some(c => c.task_id === `${NSD}-dx` && c.sender === "core"), "pending: trusted names = orchestrator + manifest orchestrators; the dx-orch dispatch is a candidate", pd);
+      let r = tver(DS);
+      expect(r.code === 0 && r.json?.verified?.some(v => v.task_id === `${NSD}-dx` && v.verified === true), "the dx-orch dispatch verifies (verified true)", r.json ?? r.err.slice(-400));
+
+      // re-verify an already-verified result: only --result-id lists it, the row is replaced, the old outcome kept
+      pd = await pending(DS, `&since_id=${rDx - 1}`);
+      expect(!pd.candidates.some(c => c.result_id === rDx), "a verified-true row does not re-enter a normal pass", pd.candidates);
+      pd = await pending(DS, `&result_id=${rDx}`);
+      expect(pd.candidates.length === 1 && pd.candidates[0].result_id === rDx, "--result-id lists an already-verified result (re-verify)", pd);
+      r = tver(DS, ["--result-id", String(rDx)]);
+      const vr = await vrow(DS, `${NSD}-dx`);
+      expect(r.code === 0 && vr?.verified === true && Array.isArray(vr.history) && vr.history.length === 1 && vr.history[0].verified === true,
+        "re-verify replaces the row and keeps the earlier outcome in history", { code: r.code, vr });
+
+      // a dispatch from a non-orchestrator name in a trust namespace never counts (a worker cannot plant its own checks)
+      await tsend(DIN, "core", mk(`${NSD}-planted`, [{ name: "t", run: `touch ${marks}/trust-planted` }], "orchestrator"));
+      await tsend(DS, "core", result(`${NSD}-planted`, SHA19));
+      pd = await pending(DS);
+      expect(!pd.candidates.some(c => c.task_id === `${NSD}-planted`) && pd.skipped.some(k => k.task_id === `${NSD}-planted` && /no dispatch from 'orchestrator' or 'dx-orch'/.test(k.reason)),
+        "a worker-planted dispatch is skipped, naming the trusted names", pd.skipped);
+      tver(DS);
+      expect(!existsSync(join(marks, "trust-planted")), "... and its check never ran");
+
+      // no credential for the namespace: every dispatch is untrusted, one SKIP 'dispatch' row per result, recorded once
+      await tsend(UIN, "orchestrator", mk(`${NSU}-a`, [{ name: "t", run: `touch ${marks}/trust-nocred` }], "orchestrator"));
+      const rU = (await tsend(US, "core", result(`${NSU}-a`, SHA19))).body.id;
+      pd = await pending(US);
+      const sk = pd.skipped.find(k => k.result_id === rU);
+      expect(pd.candidates.length === 0 && pd.orchestrator === null && pd.orchestrators.length === 0 && sk?.record === true && /no orchestrator credential/.test(sk.reason),
+        "uncredentialed namespace: no trusted names; the result is skipped with record:true and the 'no orchestrator credential' reason", pd);
+      r = tver(US);
+      const ur = await vrow(US, `${NSU}-a`);
+      expect(r.code === 0 && ur?.verified === null && ur.checks?.length === 1 && ur.checks[0].name === "dispatch" && ur.checks[0].status === "SKIP"
+        && /no orchestrator credential/.test(ur.checks[0].skip_reason), "an uncredentialed orchestrator dispatch is SKIPped: one SKIP 'dispatch' row, verified null, with the new reason", ur ?? r.err.slice(-300));
+      expect(!existsSync(join(marks, "trust-nocred")), "... and the dispatch's check never ran");
+      pd = await pending(US);
+      expect(!pd.candidates.length && !pd.skipped.some(k => k.result_id === rU), "the next pass neither lists nor re-records the skip", pd);
+
+      // ENV rows re-enter (VERIFY_ENV_RETRY_S=0 here), at most VERIFY_ENV_RETRY_MAX=2 times, only while newest
+      const cmd = `nosuchcmd-zz-${TAG}`;
+      await tsend(DIN, "orchestrator", mk(`${NSD}-env`, [{ name: "t", run: cmd }], "orchestrator"), OH);
+      const rEnv = (await tsend(DS, "core", result(`${NSD}-env`, SHA19))).body.id;
+      r = tver(DS);
+      let ve = await vrow(DS, `${NSD}-env`);
+      expect(ve?.verified === null && ve.checks[0].status === "ENV" && ve.checks[0].env_reason === "command-not-found" && ve.checks[0].tail.includes(cmd),
+        "a missing command is ENV (verified null), the tail names the command", ve ?? r.err.slice(-300));
+      pd = await pending(DS, `&since_id=${rEnv + 1000}`);
+      expect(pd.candidates.some(c => c.result_id === rEnv && c.env_retry === 1), "an ENV row re-enters a later pass even behind since_id (env_retry 1)", pd.candidates);
+      tver(DS);
+      pd = await pending(DS, `&since_id=${rEnv + 1000}`);
+      expect(pd.candidates.some(c => c.result_id === rEnv && c.env_retry === 2), "second retry is env_retry 2", pd.candidates);
+      tver(DS);
+      ve = await vrow(DS, `${NSD}-env`);
+      pd = await pending(DS, `&since_id=${rEnv + 1000}`);
+      expect(!pd.candidates.some(c => c.result_id === rEnv), "retries stop at VERIFY_ENV_RETRY_MAX (2)", pd.candidates);
+      expect(ve?.history?.length === 2 && ve.history.every(h => h.verified === null && h.checks.some(c => c.status === "ENV")), "history keeps each earlier ENV outcome", ve);
+
+      // a newer result for the task supersedes the ENV row: it does not come back as a retry
+      await tsend(DIN, "orchestrator", mk(`${NSD}-env2`, [{ name: "t", run: cmd }], "orchestrator"), OH);
+      const rE1 = (await tsend(DS, "core", result(`${NSD}-env2`, SHA19))).body.id;
+      tver(DS, ["--result-id", String(rE1)]);
+      const rE2 = (await tsend(DS, "core", result(`${NSD}-env2`, SHA19))).body.id;
+      pd = await pending(DS, `&since_id=${rE2 + 1000}`);
+      expect(!pd.candidates.some(c => c.result_id === rE1), "an ENV row whose task has a newer result does not re-enter", pd.candidates);
+    } finally {
+      tb.proc.kill("SIGTERM");
+    }
+  }
+
+  // ── 20. verifier setup step: --setup / VERIFY_SETUP (core ecaeac0) ──
+  console.log("\n20. verifier setup: success, failure/timeout/spawn error → ENV setup-failed, env, never from the dispatch");
+  {
+    const NSS = `ts${TAG}`, SS = `${NSS}-status`, SIN = `${NSS}-core`;
+    // a base commit of its own with a git-ignored root node_modules the verifier can borrow when there is no setup
+    g("checkout", "-q", "main");
+    writeFileSync(join(repo, ".gitignore"), "node_modules\n.verify\n");
+    writeFileSync(join(repo, "ok.txt"), "ok\nsection 20\n");
+    g("add", ".gitignore", "ok.txt"); g("commit", "-qm", "section 20 work");
+    mkdirSync(join(repo, "node_modules"), { recursive: true });
+    const SHA20 = g("rev-parse", "HEAD").stdout.trim();
+    const sdb = join(dir, "broker-setup.db");
+    const sb = await startScratchBroker({ root: ROOT, env: (port) => cleanEnv({ PORT: String(port), DB_PATH: sdb, SHARED_SECRET: SECRET, ADMIN_SECRET: `${SECRET}-a`,
+      ORCHESTRATOR_TOKEN_SHA256: createHash("sha256").update(ORCH_TOKEN).digest("hex"), ORCHESTRATOR_TRUST_NAMESPACES: NSS,
+      PRUNE_EXEMPT: "", WORKERS_CONFIG: "", WORKERS_TMUX_SESSION: "" }) });
+    try {
+      const sreq = async (method, path, body, headers = H) => {
+        const call = () => fetch(`${sb.base}${path}`, { method, headers, ...(body && { body: JSON.stringify(body) }) });
+        // the blocking spawnSync of a verifier run leaves the keep-alive socket idle past the server's timeout: one retry
+        const r = await call().catch(() => call());
+        let j = null; try { j = await r.json(); } catch {}
+        return { status: r.status, body: j };
+      };
+      const OH = { ...H, ...ORCH_H };
+      const sver = (args, env = {}) => {
+        const r = spawnSync(process.execPath, [join(ROOT, "verify-result.mjs"), "--status-channel", SS, "--repo", repo, "--worker", "core", ...args],
+          { env: cleanEnv({ BROKER_URL: sb.base, BROKER_SECRET: SECRET, ...env }), encoding: "utf8", timeout: 120_000 });
+        let json = null; try { json = JSON.parse(r.stdout.trim().split("\n").pop()); } catch {}
+        return { code: r.status, json, err: r.stderr };
+      };
+      // dispatch (credentialed) + result, verify that one result with the given verifier args, return the stored row
+      const sCase = async (name, checks, args = [], env = {}, extraCheckKeys = {}) => {
+        const id = `${NSS}-${name}`;
+        const d = await sreq("POST", "/messages", { channel: SIN, sender: "orchestrator", content: { ...task(id, checks), plan_required: false, ...extraCheckKeys } }, OH);
+        const rid = (await sreq("POST", "/messages", { channel: SS, sender: "core", content: result(id, SHA20) })).body.id;
+        const v = sver(["--result-id", String(rid), ...args], env);
+        const row = (await sreq("GET", `/verifications?status_channel=${SS}&task_id=${id}`)).body?.verifications?.[0];
+        return { d, v, row, c0: row?.checks?.[0] };
+      };
+
+      // 1. no --setup: nothing changes (root node_modules borrowed, no [setup] line)
+      let s = await sCase("nosetup", [{ name: "test", run: "test -L node_modules && test -f ok.txt" }]);
+      expect(s.row?.verified === true && !/\[setup\]/.test(s.c0?.tail), "no --setup: root node_modules linked as before, verified true, no [setup] in the tail", s.row ?? s.v.err.slice(-500));
+
+      // 2. setup ok: check sees what setup made, node_modules not borrowed, VERIFY_* not in the check's env
+      s = await sCase("setup-ok", [{ name: "test", run: 'test -f made-by-setup && test ! -L node_modules && test -z "${VERIFY_SHA:-}${VERIFY_REPO:-}${VERIFY_WORKTREE:-}"' }],
+        ["--setup", "touch made-by-setup && echo setup-ran-fine"]);
+      expect(s.row?.verified === true, "setup ok: the check sees the file setup made; node_modules not borrowed; VERIFY_* not leaked to the check", s.row ?? s.v.err.slice(-500));
+      expect(/\[setup\] touch made-by-setup.* exit 0/.test(s.c0?.tail) && /setup-ran-fine/.test(s.c0?.tail), "setup ok: its head line and output tail are in the check tail", s.c0?.tail);
+      expect(/setup \(--setup, timeout 600s\)/.test(s.v.err), "startup log names the setup command and its source (--setup, default timeout 600s)", s.v.err.slice(0, 400));
+
+      // 3. setup exits non-zero: every check ENV setup-failed, none runs, verified null (never FAIL)
+      const ran = join(dir, "setup-fail-ran");
+      s = await sCase("setup-fail", [{ name: "test", run: `touch ${ran}` }, { name: "lint", run: `touch ${ran}` }], ["--setup", "echo broken-install >&2; exit 4"]);
+      expect(s.row?.verified === null && s.row.checks.length === 2 && s.row.checks.every(c => c.status === "ENV" && c.env_reason === "setup-failed" && c.exit_code === 4),
+        "setup exit 4: every check is ENV setup-failed with exit_code 4, verified null", s.row);
+      expect(/\[setup\] echo broken-install.* exit 4/.test(s.c0?.tail) && /broken-install/.test(s.c0.tail.split("\n").slice(1).join("\n")), "setup fail: the tail names the setup step, its exit and its output", s.c0?.tail);
+      expect(!existsSync(ran), "setup fail: no check ran", null);
+
+      // 4. setup over --setup-timeout-s: killed (whole group), ENV setup-failed timed_out
+      const t0 = Date.now();
+      s = await sCase("setup-timeout", [{ name: "test", run: "true" }], ["--setup", "sleep 30", "--setup-timeout-s", "2"]);
+      expect(s.row?.verified === null && s.c0?.status === "ENV" && s.c0.env_reason === "setup-failed" && s.c0.timed_out === true && /timed out after 2s/.test(s.c0.tail) && Date.now() - t0 < 25_000,
+        "setup over --setup-timeout-s: killed, ENV setup-failed timed_out, verified null", s.row);
+
+      // 5. setup cannot be spawned (the verifier's own PATH holds git and a bash with a dead shebang): ENV setup-failed, exit_code null
+      const fake = join(dir, "fakebin"); mkdirSync(fake, { recursive: true });
+      writeFileSync(join(fake, "bash"), "#!/nonexistent/interpreter\n"); chmodSync(fake + "/bash", 0o755);
+      symlinkSync(spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim(), join(fake, "git"));
+      s = await sCase("setup-spawn", [{ name: "test", run: "true" }], ["--setup", "true"], { PATH: fake });
+      expect(s.row?.verified === null && s.c0?.status === "ENV" && s.c0.env_reason === "setup-failed" && s.c0.exit_code == null && /spawn failed/.test(s.c0.tail),
+        "setup that cannot be spawned: ENV setup-failed, exit_code null, tail says 'spawn failed'", s.row ?? s.v.err.slice(-500));
+
+      // 6. setup env: scrubbed like a check's (no secrets / BROKER_ / WATCHDOG_), plus VERIFY_REPO / VERIFY_WORKTREE / VERIFY_SHA
+      s = await sCase("setup-env", [{ name: "test", run: "true" }],
+        ["--setup", `test -z "\${BROKER_SECRET:-}\${BROKER_URL:-}\${SHARED_SECRET:-}\${FOO_TOKEN:-}\${WATCHDOG_BIN:-}\${ANTHROPIC_API_KEY:-}" && test "$VERIFY_SHA" = ${SHA20} && test "$VERIFY_REPO" = "${repo}" && test "$(pwd -P)" = "$(cd "$VERIFY_WORKTREE" && pwd -P)" && test -n "$PORT" && test "$PORT" != 8080 && command -v node`],
+        { FOO_TOKEN: "x", WATCHDOG_BIN: "/x/w.sh", ANTHROPIC_API_KEY: "k" });
+      expect(s.row?.verified === true, "setup env: no secret / BROKER_ / WATCHDOG_ vars; VERIFY_REPO/WORKTREE/SHA set; cwd = scratch worktree; isolated PORT; node on PATH", s.row ?? s.v.err.slice(-800));
+
+      // 7. VERIFY_SETUP / VERIFY_SETUP_TIMEOUT_S in the verifier's env work the same; --setup wins over the env
+      s = await sCase("setup-envvar", [{ name: "test", run: "test -f via-env" }], [], { VERIFY_SETUP: "touch via-env", VERIFY_SETUP_TIMEOUT_S: "30" });
+      expect(s.row?.verified === true && /\[setup\] touch via-env exit 0/.test(s.c0?.tail) && /setup \(VERIFY_SETUP, timeout 30s\)/.test(s.v.err), "VERIFY_SETUP / VERIFY_SETUP_TIMEOUT_S from the env work the same", s.row ?? s.v.err.slice(-500));
+      s = await sCase("setup-flagwins", [{ name: "test", run: "test -f via-flag && test ! -f via-env" }], ["--setup", "touch via-flag"], { VERIFY_SETUP: "touch via-env" });
+      expect(s.row?.verified === true && /setup \(--setup,/.test(s.v.err), "--setup wins over VERIFY_SETUP", s.row ?? s.v.err.slice(-500));
+
+      // 8. usage errors
+      expect(sver(["--setup", ""]).code === 1 && sver(["--setup", "true", "--setup-timeout-s", "0"]).code === 1 && sver(["--setup", "true", "--setup-timeout-s", "abc"]).code === 1,
+        "empty --setup and a bad --setup-timeout-s are usage errors (exit 1)", null);
+
+      // 9. the dispatch cannot set the setup: a 'setup' key on a check or on the envelope is ignored
+      const planted = join(dir, "planted-by-envelope");
+      s = await sCase("envelope-setup", [{ name: "test", run: `test ! -e planted && test -L node_modules`, setup: `touch ${planted}` }], [], {}, { setup: `touch ${planted}`, setup_timeout_s: 1 });
+      expect(s.d?.status < 300 && s.row?.verified === true && !existsSync(planted) && !/\[setup\]/.test(s.c0?.tail), "a 'setup' key in a dispatch check or envelope is never run (root node_modules still borrowed)", s.row ?? s.d);
+
+      // 10. a manifest cannot set it either: a 'setup' key registered on the namespace is never run
+      const mplant = join(dir, "planted-by-manifest");
+      const rr = await fetch(`${sb.base}/mcp?role=admin&ns=${NSS}`, { method: "POST", headers: { ...OH, accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "register_namespace", arguments: { admin_token: `${SECRET}-a`, manifest: JSON.stringify({
+          ns: NSS, version: "3.0", strict: false, setup: `touch ${mplant}`, verify: { setup: `touch ${mplant}` },
+          workers: [{ name: "orchestrator", inbox: `${NSS}-orchestrator`, role: "orchestrator" }, { name: "core", inbox: SIN, role: "worker", setup: `touch ${mplant}` }],
+          channels: [{ name: `${NSS}-orchestrator`, kind: "orchestrator-inbox", types: ["question", "status"] }, { name: SIN, kind: "worker-inbox", types: ["task", "plan-decision"] },
+                     { name: SS, kind: "status", types: ["result", "status", "question", "plan"] }] }) } } }) });
+      const rt = await rr.text();
+      s = await sCase("manifest-setup", [{ name: "test", run: "test ! -e " + mplant + " && test -L node_modules" }]);
+      expect(s.row?.verified === true && !existsSync(mplant) && !/\[setup\]/.test(s.c0?.tail), "a 'setup' key in a registered manifest is never run", { reg: rt.slice(0, 300), row: s.row });
+    } finally {
+      sb.proc.kill("SIGTERM");
+    }
+  }
 }
 
 main()

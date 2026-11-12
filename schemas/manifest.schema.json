@@ -31,6 +31,11 @@
       "default": false,
       "description": "Namespace default: reject fields not declared by base, extension or the common envelope. Per-channel and per-type 'closed' override."
     },
+    "extends": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*$",
+      "description": "Base namespace (a registered manifest) this one extends: local scalars win; local_types, extensions and roles merge per key (local replaces the whole entry); workers[], channels[] and channel_groups[] merge by name; base channel names and inboxes are re-prefixed '<base>-x' -> '<ns>-x'. Chains up to 8 deep, no cycles. 'extends' cannot remove anything."
+    },
     "roles": {
       "type": "object",
       "description": "Role-level extensions, applied when the envelope's 'from' is a worker with that role (workers[].role). summary_prefixes is the one place a manifest may widen base: base result.summary is a pattern (PASS|FAIL|SKIP) that ANDed fragments cannot widen, so the loader rebuilds the pattern from base + the sender role's list (cb-notes #168904). extensions are ANDed for senders with that role.",
@@ -173,7 +178,7 @@
                     "type": "array",
                     "minItems": 1
                   },
-                  "description": "Sugar for properties.<field>.enum."
+                  "description": "Sugar for properties.<field>.enum. In enums.from and enums.to the tokens '$workers' (every workers[].name) and '$role:orchestrator|worker|reviewer' (names with that role) expand to worker names and mix with literals; the loader rejects an unknown token."
                 },
                 "patterns": {
                   "type": "object",
@@ -201,6 +206,9 @@
                     "type": "object"
                   },
                   "description": "Conditional rules (if/then) applied after the type is selected, e.g. 'sprint-start requires sprint_id'."
+                },
+                "envelope_required": {
+                  "$ref": "#/definitions/envelope_required"
                 }
               },
               "additionalProperties": false
@@ -210,6 +218,49 @@
         },
         "additionalProperties": false
       }
+    },
+    "channel_groups": {
+      "type": "array",
+      "description": "One channel rule set for several channels: each group expands to one channels[] entry per name, after channels[]. A name also in channels[] (or in two groups) is rejected as 'declared twice'.",
+      "items": {
+        "type": "object",
+        "required": [
+          "names",
+          "kind",
+          "types"
+        ],
+        "properties": {
+          "names": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/properties/channels/items/properties/name"
+            }
+          },
+          "kind": {
+            "$ref": "#/properties/channels/items/properties/kind"
+          },
+          "types": {
+            "$ref": "#/properties/channels/items/properties/types"
+          },
+          "strict": {
+            "$ref": "#/properties/channels/items/properties/strict"
+          },
+          "closed": {
+            "$ref": "#/properties/channels/items/properties/closed"
+          },
+          "extensions": {
+            "$ref": "#/properties/channels/items/properties/extensions"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "default_from_to": {
+      "type": "boolean",
+      "default": false,
+      "description": "Opt-in. Every type with no from/to constraint gets from = workers[] names + orchestrator and to = the same + '*'. Skips fields already constrained (enums, properties, patterns at namespace, role or channel level), envelope:false types and base types without the field."
     },
     "local_types": {
       "type": "object",
@@ -238,6 +289,9 @@
           },
           "allOf": {
             "type": "array"
+          },
+          "envelope_required": {
+            "$ref": "#/definitions/envelope_required"
           }
         },
         "additionalProperties": false
@@ -275,7 +329,7 @@
               "type": "array",
               "minItems": 1
             },
-            "description": "Sugar for properties.<field>.enum."
+            "description": "Sugar for properties.<field>.enum. In enums.from and enums.to the tokens '$workers' (every workers[].name) and '$role:orchestrator|worker|reviewer' (names with that role) expand to worker names and mix with literals; the loader rejects an unknown token."
           },
           "patterns": {
             "type": "object",
@@ -303,11 +357,30 @@
               "type": "object"
             },
             "description": "Conditional rules (if/then) applied after the type is selected, e.g. 'sprint-start requires sprint_id'."
+          },
+          "envelope_required": {
+            "$ref": "#/definitions/envelope_required"
           }
         },
         "additionalProperties": false
       }
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "definitions": {
+    "envelope_required": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "type",
+          "task_id",
+          "from",
+          "to",
+          "subject"
+        ]
+      },
+      "description": "Local types only: the implied-envelope fields required (default all of type, task_id, from, to, subject; 'type' is always required). On a channel or namespace extension it overrides the local_types entry. Rejected on base types, with envelope:false, and under roles."
+    }
+  }
 }

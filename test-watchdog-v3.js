@@ -23,10 +23,10 @@ import { mkdtempSync, writeFileSync, chmodSync, readdirSync, rmSync, existsSync,
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 
 const ROOT       = dirname(fileURLToPath(import.meta.url));
-const BROKER_URL = process.env.BROKER_URL || "http://localhost:8080/mcp";
+const BROKER_URL = scratchBrokerUrl();
 const BASE_URL   = BROKER_URL.replace(/\/mcp\/?$/, "");
 const SECRET     = process.env.SHARED_SECRET || "";
 const TAG        = Date.now().toString(36);
@@ -455,6 +455,19 @@ async function testFallbackHandoff(client) {
     expect(await w9.waitFor(/fallback handoff posted for \S+ \(kill-rotation/, 40_000), "rotation kill + rate-limit error: fallback handoff posted (kill-rotation)", w9.log());
     expect(!/rate-limited exit — no fallback handoff/.test(w9.log()), "…not suppressed as a rate-limited exit", w9.log());
   } finally { await w9.stop(); rmSync(dir9, { recursive: true, force: true }); }
+
+  // Two pending tasks; the dirty files belong to the newer one's files.write. The ledger-state pick
+  // (oldest pending) would name t1; the files-touched pick names t2.
+  const ns10 = `ww${TAG}`, dir10 = gitDir(true);
+  const task10 = (n, write) => post(client, `${ns10}-backend`, "orchestrator", { type: "task", task_id: `${ns10}-${n}`, from: "orchestrator", to: "backend", subject: "fake task", files: { write } });
+  await task10("t1", ["other.js", "lib/"]); await task10("t2", ["./half-done.js"]);
+  const w10 = startWatchdog({ ns: ns10, dir: dir10, task: `${ns10}-t1`, plan: "big:100:60", env: { ROTATE_AT_TOKENS: "4000", MAX_SESSION_SECONDS: "3" } });
+  try {
+    expect(await w10.waitFor(/fallback handoff posted for \S+ \(timeout/, 30_000), "files-touched pick: fallback handoff posted", w10.log());
+    const fb = fallbacks(await statuses(client, ns10));
+    expect(fb.length === 1 && fb[0].task_id === `${ns10}-t2`, "the handoff names the pending task whose files.write the dirty files match (t2), not the oldest (t1)", fb.map(m => m.task_id));
+    expect(/dirty files match \S+-t2's files\.write, not ledger pick \S+-t1/.test(w10.log()), "log names both picks", w10.log().split("\n").filter(l => /fallback|dirty files/.test(l)));
+  } finally { await w10.stop(); rmSync(dir10, { recursive: true, force: true }); }
 }
 
 // The MCP URL's identity: ns= and as= always, role= only when opted in (WATCHDOG_ROLE_URL=1,

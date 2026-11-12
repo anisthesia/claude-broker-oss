@@ -25,10 +25,15 @@
 //      (plan_unapproved) — the live repro shape; an orchestrator waiver (approve + body.waiver) turns it done;
 //      a reviewer's medium task is not gated unless plan_required: true; tasks dispatched before the
 //      gate-live marker (first type:plan on the status channel) are not gated
+//   8. exemption rule (core 7faea31): a task dispatched before the first plan but resulting after it is failed
+//      plan_unapproved (waiver lets it through); a result that predates the first plan keeps its state; an
+//      empty status channel is 'planning' from the first dispatch; in a trust namespace a worker-sent
+//      type:task creates / changes no ledger row
 import { spawn, spawnSync } from "child_process";
 import { mkdtempSync, writeFileSync, readdirSync, copyFileSync, chmodSync, rmSync, mkdirSync } from "fs";
 import { createHash } from "crypto";
 import { startScratchBroker } from "./test-lib-broker.js";
+import "./test-lib/hermetic.js";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
@@ -105,7 +110,7 @@ function manifest(ns, extra = {}) {
 let broker, BASE, brokerLog = "";
 async function startBroker() {
   const h = await startScratchBroker({ root: ROOT, onData: d => { brokerLog += d; },
-    env: (port) => cleanEnv({ PORT: String(port), DB_PATH: join(dir, "broker.db"), SHARED_SECRET: SECRET, ADMIN_SECRET: `${SECRET}-a`, BASE_SCHEMAS_DIR: baseDir,
+    env: (port) => cleanEnv({ DOTENV_CONFIG_PATH: "/dev/null", PORT: String(port), DB_PATH: join(dir, "broker.db"), SHARED_SECRET: SECRET, ADMIN_SECRET: `${SECRET}-a`, BASE_SCHEMAS_DIR: baseDir,
       ORCHESTRATOR_TOKEN_SHA256: createHash("sha256").update(ORCH_TOKEN).digest("hex"), ORCHESTRATOR_TRUST_NAMESPACES: NT,
       WATCHDOG_BIN: "", WORKERS_CONFIG: "", WORKERS_LOG_DIR: join(dir, "logs"), WORKERS_TMUX_SESSION: "", TMUX_BIN: "", PRUNE_EXEMPT: "" }) });
   broker = h.proc;
@@ -360,7 +365,7 @@ exit 0
 
   // ── 6. orchestrator credential ──────────────────────────────────────────────
   console.log("\n[6] orchestrator credential: reserved senders in a trust namespace");
-  r = await call(admin, "register_namespace", { manifest: JSON.stringify(manifest(NT, { plan_gate: true })) });
+  r = await call(admin, "register_namespace", { manifest: JSON.stringify(manifest(NT, { plan_gate: true })), admin_token: `${SECRET}-a` });
   expect(!r.isError, "trust namespace registered (orchestrator-role worker 'boss')", r.text);
   const TT = (s) => `${NT}-${s}`, ST = TT("status");
   const ledT = async () => JSON.parse((await call(admin, "get_task_ledger", { status_channel: ST })).text);
@@ -486,6 +491,62 @@ exit 0
   await disp("rv", "rv2", "small", { plan_required: true });
   r = await res(rv, "rv2", "PASS — reviewed");
   expect(r.isError && /plan not approved/.test(r.text), "... unless its dispatch sets plan_required: true", r.text);
+
+  // ── 8. exemption rule (core 7faea31) ────────────────────────────────────────
+  // plan_gate alone makes the gate live; the only exemption is a task whose RESULT predates the status channel's
+  // first type:plan. A task dispatched before that first plan is gated like any other once the plan exists.
+  console.log("\n[8] plan gate exemption rule");
+  const NP = `tx${TAG}`, NE = `ty${TAG}`, SP = `${NP}-status`;
+  for (const ns of [NP, NE]) {
+    r = await call(admin, "register_namespace", { manifest: JSON.stringify(manifest(ns, { plan_gate: true })) });
+    expect(!r.isError, `gated namespace ${ns} registered`, r.text);
+  }
+  const orchP = await connect(`?role=orchestrator&ns=${NP}`), orchE = await connect(`?role=orchestrator&ns=${NE}`);
+  const coreP = await connect(`?role=worker&ns=${NP}&as=core`);
+  const PX = (x) => `${NP}-${x}`;
+  const ledP = async () => JSON.parse((await call(admin, "get_task_ledger", { status_channel: SP })).text);
+  const rawResult = (ns, id, summary) => send(`${ns}-status`, "core", { type: "result", task_id: id, from: "core", to: "boss", subject: `gate ${id}`, summary });
+  // Both tasks dispatched while the status channel has no plan at all; "old" gets its PASS before the first plan.
+  for (const id of ["early", "old"]) {
+    r = await call(orchP, "dispatch_task", { to: "core", task_id: PX(id), subject: `gate ${id}`, body: "b", scope: "medium", ...full });
+    expect(!r.isError, `${id}: medium task dispatched before the first plan`, r.text);
+  }
+  await call(orchP, "dispatch_task", { to: "core", task_id: PX("first"), subject: "gate first", body: "b", scope: "medium", ...full });
+  await rawResult(NP, PX("old"), "PASS — finished before any plan existed");
+  // No type:plan exists yet, so there is no "first plan" for this result to predate: not exempt, the gate is live.
+  expect(row(await ledP(), PX("old"))?.state === "failed" && row(await ledP(), PX("old")).plan_unapproved === true,
+    "old: PASS while the channel has no plan at all → failed plan_unapproved (plan_gate alone makes the gate live)", row(await ledP(), PX("old")));
+  r = await call(coreP, "post_plan", { task_id: PX("first"), approach: "a", steps: ["s"], files: {} });
+  expect(!r.isError, "the namespace's first type:plan is posted (gate goes live)", r.text);
+  await rawResult(NP, PX("early"), "PASS — after the first plan, never approved");
+  let ledX = await ledP();
+  expect(row(ledX, PX("early"))?.state === "failed" && row(ledX, PX("early")).plan_unapproved === true,
+    "early: medium dispatched BEFORE the first plan, PASS after it, no approval → failed, plan_unapproved", row(ledX, PX("early")));
+  expect(row(ledX, PX("old"))?.state === "done" && !row(ledX, PX("old")).plan_unapproved,
+    "old: once the first plan lands AFTER its result, the task is exempt: done, not plan_unapproved (state flips failed → done)", row(ledX, PX("old")));
+  expect(row(ledX, PX("first"))?.state === "plan-review", "first: its own plan awaits a decision (plan-review)", row(ledX, PX("first")));
+  await call(orchP, "decide_plan", { task_id: PX("early"), decision: "approve", waiver: true, notes: "gate-in-flight waiver" });
+  expect(row(await ledP(), PX("early"))?.state === "done", "early: an orchestrator waiver (approve + body.waiver) lets the in-flight task through", row(await ledP(), PX("early")));
+
+  // Empty status channel: planning from the first dispatch.
+  r = await call(orchE, "dispatch_task", { to: "core", task_id: `${NE}-e1`, subject: "gate e1", body: "b", scope: "medium", ...full });
+  const ledE = JSON.parse((await call(admin, "get_task_ledger", { status_channel: `${NE}-status` })).text);
+  expect(!r.isError && ledE.tasks.length === 1 && row(ledE, `${NE}-e1`)?.state === "planning" && row(ledE, `${NE}-e1`).plan_required === true,
+    "empty status channel: a medium task is 'planning' from its first dispatch", { r: r.text, ledE });
+
+  // Trust namespace (NT, plan_gate on): a worker-sent type:task shapes no ledger row.
+  const before = JSON.stringify(row(await ledT(), TT("real")));
+  const workerTask = (id, extra = {}) => call(wk2T, "send_message", { channel: TT("core"), sender: "wk2",
+    content: JSON.stringify({ type: "task", task_id: id, from: "wk2", to: "core", subject: "worker-sent task", scope: "large", ...extra }) });
+  r = await workerTask(TT("wt1"));
+  expect(!r.isError, "worker posts a type:task under its own name (lands; the ledger ignores it)", r.text);
+  r = await workerTask(TT("wt2"), { plan_required: false });
+  expect(!r.isError, "worker posts a type:task with plan_required:false", r.text);
+  r = await workerTask(TT("real"), { plan_required: false });
+  expect(!r.isError, "worker re-dispatches an existing task with plan_required:false", r.text);
+  const ledAfter = await ledT();
+  expect(!row(ledAfter, TT("wt1")) && !row(ledAfter, TT("wt2")), "trust ns: worker-sent type:task (with or without plan_required:false) creates no ledger row", [row(ledAfter, TT("wt1")), row(ledAfter, TT("wt2"))]);
+  expect(JSON.stringify(row(ledAfter, TT("real"))) === before, "trust ns: a worker-sent task for an existing id changes no existing row", { before, after: row(ledAfter, TT("real")) });
 }
 
 main()

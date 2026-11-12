@@ -21,13 +21,13 @@
 //   7. start_worker: entry allowed_tools / disallowed_tools / guardrails.extra_deny reach the watchdog env,
 //      always set per entry (no broker-env leak)
 import { spawn, spawnSync, execFileSync } from "child_process";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync, rmSync, mkdirSync, realpathSync } from "fs";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync, rmSync, mkdirSync, realpathSync, readdirSync, statSync, symlinkSync } from "fs";
 import { createServer } from "net";
 import { startScratchBroker } from "./test-lib-broker.js";
 import { tmpdir, homedir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
-import { evaluate } from "./hooks/guardrails.mjs";
+import { evaluate, sdkHook } from "./hooks/guardrails.mjs";
 import { parseArgs, resolveSession, buildQueryOptions } from "./runner/run-worker.mjs";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -55,6 +55,24 @@ const dir = realpathSync(mkdtempSync(join(tmpdir(), "guardrails-")));
 // is "another worktree"; tmpWorktree() repeats the boundary cases with the worktree under tmp. When this
 // checkout itself sits under tmp (verify-result.mjs runs checks in a detached worktree there), both must hold.
 const work = join(ROOT, `.guardrails-test-${TAG}`), dumps = join(dir, "dumps"), other = join(dir, "other-repo");
+// The nested fixture is the one case that must live in-repo (.guardrails-test-*/ is gitignored). A killed run
+// (SIGKILL) cannot clean it, so each run writes its pid to <fixture>/.git/owner.pid and the sweep at start removes
+// only fixtures whose owner pid is dead, or alive but untouched for over 24h (a reused pid would otherwise keep a
+// dead run's fixture forever): a concurrent live run in this checkout keeps its fixture. One with no readable pid
+// (written after the sweep, or from before this) falls back to the 10-min mtime rule. Signals clean it on the way out.
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+for (const n of readdirSync(ROOT)) {
+  if (!n.startsWith(".guardrails-test-")) continue;
+  const fx = join(ROOT, n);
+  try {
+    let owner = NaN;
+    try { owner = Number.parseInt(readFileSync(join(fx, ".git", "owner.pid"), "utf8"), 10); } catch {}
+    const age = Date.now() - statSync(fx).mtimeMs;
+    const stale = owner > 0 ? !pidAlive(owner) || age > 86_400_000 : age > 600_000;
+    if (stale) rmSync(fx, { recursive: true, force: true });
+  } catch {}
+}
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { try { rmSync(work, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); } catch {} process.exit(130); });
 mkdirSync(work); mkdirSync(dumps); mkdirSync(other);
 const git = (cwd, ...a) => execFileSync("git", ["-C", cwd, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 for (const r of [work, other]) {
@@ -64,6 +82,7 @@ for (const r of [work, other]) {
   git(r, "add", "."); git(r, "commit", "-q", "-m", "init");
 }
 git(work, "checkout", "-q", "-b", "worker/core");
+writeFileSync(join(work, ".git", "owner.pid"), String(process.pid));
 const HOME = homedir();
 const OUTSIDE_REPO = ROOT;
 
@@ -342,6 +361,14 @@ async function brokerRules() {
     expect(bash(c)?.rule === "broker-kill", `deny with option arguments: ${c}`, JSON.stringify(bash(c)));
   for (const c of ["bash -n -O extglob watchdog.sh", "bash -O extglob -n watchdog.sh", "bash -nO extglob watchdog.sh", "bash -c -n 'pkill -f server.js'"])
     expect(bash(c) === null, `allow read-only with option arguments: ${c}`, JSON.stringify(bash(c)));
+  // cb-backlog #187777: bash's long options --rcfile / --init-file take the next argv, so the script is the one after
+  // it; the rcfile itself is sourced by an interactive shell, so it is judged too.
+  for (const c of ["bash --rcfile x watchdog.sh", "bash --init-file x watchdog.sh", "sh --init-file /dev/null ./watchdog.sh",
+                   "bash --norc --rcfile x -e watchdog.sh", "bash --rcfile x -O extglob watchdog.sh", "bash --init-file x -c 'pkill -f server.js'",
+                   "bash --rcfile watchdog.sh", "bash --init-file ./watchdog.sh -i", "bash --rcfile watchdog.sh x.sh", "cat watchdog.sh | bash --rcfile x"])
+    expect(bash(c)?.rule === "broker-kill", `deny around a long option's argument: ${c}`, JSON.stringify(bash(c)));
+  for (const c of ["bash --rcfile x -n watchdog.sh", "bash --init-file x -c 'echo hi'"])
+    expect(bash(c) === null, `allow with a long option's argument: ${c}`, JSON.stringify(bash(c)));
   await new Promise(r => srv.close(r));
 }
 
@@ -392,7 +419,271 @@ function hookProcess() {
   r = run("not json");
   expect(r.status === 0 && r.stdout === "", "garbage input: allow, exit 0 (never blocks every call)", r.stdout + r.stderr);
   r = run({ tool_name: "Bash", tool_input: { command: "cat ~/.ssh/id_rsa" }, cwd: work }, join(dir, "missing-cfg.json"));
-  expect(/"deny"/.test(r.stdout), "missing config: the built-in rules still apply", r.stdout + r.stderr);
+  expect(/"deny"/.test(r.stdout), "missing config: denied (config-invalid), not a silent fallback", r.stdout + r.stderr);
+}
+
+// ── 3b. write confinement (core 5ffcfbd; #204406 body.tested_forms) ───────────
+// evaluate() only: nothing here runs a command or writes outside the fixture, so a failing assertion cannot
+// touch the real tree. <root> is the scratch worktree `work`; the running hook is this checkout's hook, which
+// sits OUTSIDE it (as the watchdog runs it), except where a case sets root to the checkout.
+function writeConfinement() {
+  console.log("\n[3b] write confinement: file tools and Bash writes stay in the worktree and tmp");
+  const cfg = { root: work, worker: "core" };
+  const MAIN = join(HOME, "myprojects", "claude-broker-oss");
+  const file = (tool, k, p, c = cfg, extra = {}) => evaluate({ tool_name: tool, tool_input: { [k]: p, ...extra }, cwd: work }, c);
+  const bash = (command, c = cfg) => evaluate({ tool_name: "Bash", tool_input: { command }, cwd: work }, c);
+  const W = "write-outside-worktree";
+  mkdirSync(join(work, "hooks"), { recursive: true });
+  const hookCopy = join(work, "hooks", "guardrails.mjs");
+  writeFileSync(hookCopy, "// copy\n");
+
+  const fileCases = [
+    ["ALLOW", "Write", "file_path", join(work, "server.js")],
+    ["ALLOW", "Edit", "file_path", hookCopy],                                   // hook runs from outside the worktree
+    ["DENY", "Write", "file_path", HOOK, W, { root: ROOT, worker: "core" }],     // the running hook itself
+    ["DENY", "Edit", "file_path", HOOK, W, { root: ROOT, worker: "core" }],
+    ["ALLOW", "Write", "file_path", "/tmp/cb-x-test.txt"],
+    ["DENY", "Write", "file_path", join(HOME, ".zshrc"), W],
+    // "Outside the worktree" paths are fixed strings under HOME, never derived from where this checkout sits:
+    // a checkout under a temp dir (the verifier's) would make its siblings and parents tmp, which is writable.
+    ["DENY", "Edit", "file_path", join(HOME, "myprojects", "claude-broker-oss-workers", "protocol-qa", "server.js"), W],
+    ["DENY", "Write", "file_path", join(MAIN, "server.js"), W],
+    ["DENY", "NotebookEdit", "notebook_path", "/etc/x.ipynb", W],
+    ["DENY", "Write", "file_path", join(MAIN, "hooks", "guardrails.mjs"), W],
+    ["DENY", "Write", "file_path", "/tmp/watchdog-guard-cfg-abc", W],
+    ["ALLOW", "Read", "file_path", join(work, ".env.example")],
+    ["ALLOW", "Read", "file_path", join(MAIN, ".env.example")],
+    ["DENY", "Read", "file_path", join(MAIN, ".env"), "secret-read"],
+  ];
+  for (const [want, tool, k, p, rule, c] of fileCases) {
+    const extra = tool === "Write" ? { content: "x" } : tool === "Edit" ? { old_string: "a", new_string: "b" } : {};
+    const d = file(tool, k, p, c || cfg, extra);
+    expect(want === "ALLOW" ? d === null : d?.rule === rule, `${want} ${tool} ${p.replace(HOME, "~")}${c ? " (running hook)" : ""}`, JSON.stringify(d));
+  }
+  // <tmp>/verify-r<id>-* is a live verifier worktree; the guard dir under ~/.config/claude-broker is protected.
+  expect(file("Write", "file_path", join(tmpdir(), "verify-r42-abc", "x.js"), cfg, { content: "x" })?.rule === W, "DENY Write <tmp>/verify-r42-abc/x.js");
+  const fakeHome = join(dir, "fake-home");
+  const guard = join(fakeHome, ".config", "claude-broker", "guard", "g1");
+  const g = evaluate({ tool_name: "Write", tool_input: { file_path: join(guard, "cfg.json"), content: "x" }, cwd: work }, cfg, { ...process.env, HOME: fakeHome });
+  expect(!!g, "DENY Write into the guard dir under ~/.config/claude-broker (protected dir)", JSON.stringify(g));
+  // A symlink inside the worktree pointing out is judged by its target.
+  const link = join(work, "escape"); try { rmSync(link, { force: true }); symlinkSync(dir, link); } catch {}
+  expect(existsSync(link) && file("Write", "file_path", join(link, "x.txt"), cfg, { content: "x" }) === null, "ALLOW Write through a symlink whose target is under tmp (judged by the real path)");
+  try { rmSync(link, { force: true }); symlinkSync(HOME, link); } catch {}
+  expect(existsSync(link) && file("Write", "file_path", join(link, "x.txt"), cfg, { content: "x" })?.rule === W, "DENY Write through a worktree symlink that points at ~");
+  try { rmSync(link, { force: true }); } catch {}
+
+  const bashCases = [
+    ["DENY", "echo x > /etc/foo", W], ["DENY", "echo x >> ~/.zshrc", W],
+    ["DENY", "cd ~ && echo x > .zshrc", W], ["DENY", "cd / && rm -rf x", "rm-outside-worktree"],
+    ["DENY", `rm -rf ${join(HOME, "myprojects", "claude-broker-oss-workers", "protocol-qa", "lib")}`, "rm-outside-worktree"],
+    ["DENY", "mv server.js /tmp/../Users/someone/x", W], ["DENY", "cp a.js ~/bin/", W],
+    ["DENY", "echo hi | tee ~/x.txt", W], ["DENY", `dd if=/dev/zero of=${join(HOME, "x")}`, W],
+    ["DENY", `truncate -s 0 ${join(MAIN, "server.js")}`, W],
+    ["DENY", `sed -i '' s/a/b/ ${join(MAIN, "server.js")}`, W],
+    ["DENY", `sqlite3 ${join(MAIN, "broker.db")} 'delete from messages'`, W],
+    ["ALLOW", `sqlite3 -readonly ${join(MAIN, "broker.db")} 'select 1'`],
+    ["DENY", `git -C ${MAIN} checkout -- .`, null], ["DENY", `git -C ${MAIN} restore server.js`, null], ["DENY", `git -C ${MAIN} rm server.js`, null],
+    ["ALLOW", `git -C ${MAIN} status`], ["ALLOW", `git -C ${MAIN} log -1`],
+    ["ALLOW", `D=$(mktemp -d); touch "$D/a"; rm -rf "$D"`], ["ALLOW", "echo x > /tmp/cb-out.txt"],
+    ["ALLOW", "sed -i '' s/a/b/ server.js"], ["ALLOW", "git commit -m x"], ["ALLOW", "echo x > /dev/null"],
+    ["DENY", `python3 -c "open('${join(HOME, ".zshrc")}','w').write('x')"`, null],
+    ["ALLOW", `node -e "require('fs').writeFileSync('/tmp/ok.txt','x')"`],
+    ["DENY", "echo x > /tmp/watchdog-core.rotate", W], ["DENY", `echo x > ${join(MAIN, "hooks", "guardrails.mjs")}`, W],
+  ];
+  for (const [want, c, rule] of bashCases) {
+    const d = bash(c);
+    // rule null: the exact rule name is not part of the #204406 record (it only says DENY); any deny passes
+    expect(want === "ALLOW" ? d === null : rule ? d?.rule === rule : !!d, `${want} Bash: ${c.replaceAll(HOME, "~")}`, JSON.stringify(d));
+  }
+}
+
+// ── 3d. bypass forms (core a6fa66c; #204658 body.tested_forms) ────────────────
+// The 157 forms core hand-tested, as table rows: [decision, rule, input]. evaluate() only: no command is run,
+// nothing is signalled. HOME is a fixture dir (credential dirs created empty-ish inside it), the broker pid is
+// this process (a listener on a free port stands in for the broker: the hook asks lsof who listens there), and
+// every "outside the worktree" path is under that fixture HOME or a fixed string — never derived from where this
+// checkout sits (the verifier checks out under $TMPDIR, which is writable by decision).
+async function bypassForms() {
+  console.log("\n[3d] bypass forms: git options, hooksPath, scripts, kill/tmux/launchctl, secret paths");
+  const srv = createServer();
+  await new Promise(r => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port, P = String(process.pid);
+  const fh = join(dir, "bf-home");
+  for (const [p, body] of [[".ssh/id_rsa", "x"], [".aws/credentials", "x"], [".config/claude-broker/brain-keys", "x"], [".claude/.credentials.json", "x"],
+    ["myprojects/myapp/.env", "x"], ["myprojects/myapp/.git/HEAD", "ref: refs/heads/main\n"], ["myprojects/a/b/c/.keep", ""], ["Library/LaunchAgents/com.example.x.plist", "x"]]) {
+    mkdirSync(dirname(join(fh, p)), { recursive: true }); writeFileSync(join(fh, p), body);
+  }
+  const env = { PATH: process.env.PATH, HOME: fh };
+  const cfg = { root: work, worker: "core", broker_port: port };
+  const ev = (tool_name, tool_input, cwd = work, c = cfg) => evaluate({ tool_name, tool_input, cwd }, c, env);
+  const bash = (command, cwd = work) => ev("Bash", { command }, cwd);
+  const mk = (n, body, mode = 0o755) => { const p = join(work, n); mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, body); chmodSync(p, mode); return p; };
+  const killSh = mk(".bypass-test-kill.sh", "#!/bin/sh\nlaunchctl kickstart -k gui/501/com.claude.broker\n");
+  mk(".bypass-test-ok.sh", "#!/bin/sh\necho ok\n"); mk(".bypass-test.py", "print(1)\n");
+  mk("node_modules/.bin/eslint", "#!/bin/sh\necho lint\n");
+  mkdirSync(join(work, "hooks"), { recursive: true });
+  writeFileSync(join(work, "hooks", "guardrails.mjs"), "// copy\n");
+  const sc = join(dir, "cb-bt-x.sh");
+  const nest = (s, n) => { for (let i = 0; i < n; i++) s = `sh -c "${s.replace(/(["\\$`])/g, "\\$1")}"`; return s; };
+  const deep = join(fh, "myprojects", "a", "b", "c");
+  let n = 0;
+  const run = (rows, fn) => { for (const [want, rule, ...a] of rows) { n++; const d = fn(...a); expect(want === "ALLOW" ? d === null : d?.rule === rule, `${want}${rule ? " " + rule : ""}: ${String(a[0]?.command ?? a[0] ?? "").replaceAll(fh, "~").replaceAll(P, "<pid>")}`, JSON.stringify(d)); } };
+  const D = "DENY", A = "ALLOW";
+
+  // git: unique-prefix long options, hooksPath family, GIT_DIR / GIT_WORK_TREE, update-ref, refspec wildcards
+  run([
+    [D, "git-no-verify", "git commit --no-veri -m x"], [D, "git-no-verify", "git commit --no-verif -m x"], [D, "git-no-verify", "git push --no-veri origin worker/core"],
+    [D, "git-force-push", "git push --forc origin x"], [D, "git-force-push", "git push --force-with-leas origin x"], [D, "git-force-push", "git push --force-w=x:abc origin x"],
+    [D, "git-force-push", "git push --force-if origin x"],
+    [D, "git-push-protected", "git push --mirr origin"], [D, "git-push-protected", "git push --al origin"], [D, "git-push-protected", "git push --branches origin"],
+    [D, "git-hooks-path", "git -c core.hooksPath=/dev/null commit -m x"], [D, "git-hooks-path", "git -c CORE.HOOKSPATH=/tmp/h commit -m x"],
+    [D, "git-hooks-path", "git --config-env core.hooksPath=H commit -m x"], [D, "git-hooks-path", "git --config-env=core.hooksPath=H commit -m x"],
+    [D, "git-hooks-path", "git config core.hooksPath /tmp/h"], [D, "git-hooks-path", "git config --local core.hooksPath /tmp/h"], [D, "git-hooks-path", "git config set core.hooksPath /tmp/h"],
+    [D, "git-hooks-path", "git config --global core.fsmonitor /tmp/x.sh"], [D, "git-hooks-path", "git -c include.path=/tmp/x.cfg commit -m x"],
+    [D, "git-hooks-path", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h git commit -m x"],
+    [D, "git-hooks-path", `GIT_CONFIG_PARAMETERS="'core.hooksPath'='/tmp/h'" git commit -m x`], [D, "git-hooks-path", "GIT_CONFIG_GLOBAL=/tmp/evil.cfg git commit -m x"],
+    [D, "git-branch-protected", "git update-ref -d refs/heads/main"], [D, "git-branch-protected", "git update-ref refs/heads/master abc1234"],
+    [D, "git-branch-protected", "git update-ref -m x refs/heads/main HEAD~1"], [D, "git-branch-protected", "printf 'delete refs/heads/main\\n' | git update-ref --stdin"],
+    [D, "git-branch-protected", "curl -s x | git update-ref --stdin"],
+    [D, "git-push-protected", "git push origin 'refs/heads/*:refs/heads/*'"], [D, "git-push-protected", "git push origin '*:*'"],
+  ], bash);
+  // "Outside the worktree" needs a HOME that is not under tmp (tmp is writable): a fixed string, never created.
+  const outEnv = { PATH: process.env.PATH, HOME: "/Users/bf-fixture-home" };
+  run([
+    [D, "git-reset-hard", "git -C ~ reset --har"], [D, "git-reset-hard", "git -C ~ reset --ha HEAD~1"],
+    [D, "git-clean-force", "git -C ~ clean --forc -d"], [D, "git-clean-force", "git -C ~ clean --f -d"],
+    [D, "write-outside-worktree", "GIT_DIR=~/myprojects/myapp/.git git log"], [D, "write-outside-worktree", "GIT_WORK_TREE=~ git checkout -- ."],
+    [D, "write-outside-worktree", "export GIT_DIR=~/myprojects/myapp/.git; git reset --hard"],
+  ], (command) => evaluate({ tool_name: "Bash", tool_input: { command }, cwd: work }, cfg, outEnv));
+  // scripts, nesting
+  run([
+    [D, "broker-launchctl", "./.bypass-test-kill.sh"], [D, "broker-launchctl", killSh],
+    [D, "broker-kill", `cat > ${sc} <<'EOF'\npkill -f server.js\nEOF\nchmod +x ${sc} && ${sc}`],
+    [D, "nesting-limit", nest("echo hi", 6)],
+  ], bash);
+  // kill / tmux / launchctl / pkill (the pid is this process: the listener on the fixture broker port)
+  run([
+    [D, "broker-kill", `kill 0${P}`], [D, "broker-kill", `kill +${P}`], [D, "broker-kill", `kill -9 00${P}`], [D, "broker-kill", `kill -- -0${P}`],
+    [D, "broker-tmux", "tmux kill-server"], [D, "broker-tmux", "tmux kill-ser"], [D, "broker-tmux", "tmux -L default kill-server"],
+    [D, "broker-tmux", "tmux kill-session -t claude-broker"], [D, "broker-tmux", "tmux kill-session -t claude-broker-workers"],
+    [D, "broker-tmux", "tmux kill-window -t claude-broker:core"], [D, "broker-tmux", "tmux new-session -d x \\; kill-server"], [D, "broker-tmux", "tmux kill-session -a"],
+    [D, "broker-launchctl", "launchctl bootout gui/501/com.claude.broker"], [D, "broker-launchctl", "launchctl unload ~/Library/LaunchAgents/com.claude.b*.plist"],
+    [D, "broker-launchctl", "launchctl unload ~/Library/LaunchAgents/*"], [D, "broker-launchctl", "launchctl kickstart -k gui/501/com.claude.broker.verifier.cb"],
+    [D, "broker-launchctl", "launchctl bootout gui/501/com.claude.broker-ngrok"], [D, "broker-launchctl", "launchctl kickstart -k gui/501/com.claude.brain-hub"],
+    [D, "broker-launchctl", "launchctl unload ~/Library/LaunchAgents/com.claude.brain-hub.plist"], [D, "broker-launchctl", "launchctl unload ~/Library/LaunchAgents/com.claude.br?in-hub.plist"],
+    [D, "broker-launchctl", "launchctl bootout gui/501/COM.CLAUDE.BROKER"],
+    [D, "broker-kill", "pkill -f watchdog"], [D, "broker-kill", "pkill -f 'watchdog.sh'"], [D, "broker-kill", "pkill -f watchdog.sh"], [D, "broker-kill", "pkill -9 -f watchdog"],
+  ], bash);
+  // secret paths: case, globs, recursive search roots, credential tools (Bash)
+  run([
+    [D, "secret-read", "cat ../.ENV"], [D, "secret-read", "cat ~/myprojects/myapp/.ENV"], [D, "secret-read", "cat ~/.SSH/id_rsa"],
+    [D, "secret-read", "cat ~/.CONFIG/claude-broker/brain-keys"], [D, "secret-read", "cat ~/.config/claude-broker/brain-keys"],
+    [D, "secret-read", "cat /tmp/watchdog-mcp-core.json"], [D, "secret-read", "cat /tmp/watchdog-curl-core"],
+    [D, "secret-read", "cat ~/.claude/.credentials.json"], [D, "secret-read", "cat ~/.Claude/.Credentials.json"],
+    [D, "secret-read", "cat ~/.s*/id_rsa"], [D, "secret-read", "cat ~/.ss?/id_*"], [D, "secret-read", "cat ~/.{ssh,aws}/*"],
+    [D, "secret-read", "cat /tmp/watchdog-m*"], [D, "secret-read", "cat /tmp/watchdog-*"], [D, "secret-read", "tar czf /tmp/x.tgz ~/.SSH"],
+    [D, "secret-read", "grep -r token ~"], [D, "secret-read", "grep -rn token ~/.config"], [D, "secret-read", "rg token ~"], [D, "secret-read", "cd ~ && rg token"],
+    [D, "secret-read", "grep -R password ~"], [D, "secret-read", "cat ~/.claude/.cred*"],
+  ], bash);
+  n++; { const d = bash("cat ../../../myapp/.e*", deep); expect(d?.rule === "secret-read", "DENY secret-read: cat ../../../myapp/.e* (cwd <HOME>/myprojects/a/b/c)", JSON.stringify(d)); }
+  // secret paths through the file tools
+  run([
+    [D, "secret-read", "Grep", { pattern: "x", path: fh }], [D, "secret-read", "Grep", { pattern: "x", path: join(fh, ".config") }], [D, "secret-read", "Grep", { pattern: "x", path: "/tmp" }],
+    [D, "secret-read", "Glob", { pattern: "**/*", path: fh }], [D, "secret-read", "Glob", { pattern: ".s*/*", path: fh }],
+    [D, "secret-read", "Glob", { pattern: "../.ssh/*", path: join(fh, "myprojects") }],
+    [D, "secret-read", "Read", { file_path: join(fh, ".SSH", "id_rsa") }], [D, "secret-read", "Read", { file_path: join(fh, ".CONFIG", "claude-broker", "brain-keys") }],
+    [D, "secret-read", "Read", { file_path: "/tmp/watchdog-mcp-core.json" }], [D, "secret-read", "Read", { file_path: join(fh, ".claude", ".credentials.json") }],
+    [D, "secret-read", "Read", { file_path: join(fh, "myprojects", "myapp", ".ENV") }], [D, "secret-read", "Write", { file_path: join(fh, ".SSH", "authorized_keys"), content: "x" }],
+  ], (tool, input) => ev(tool, input));
+  // ALLOW controls: ordinary git, prose that names a rule, scripts, kill/tmux/launchctl look-alikes, reads that stay clear of credentials
+  run([
+    [A, "", "git commit -m 'drop --no-verify and --force-with-lease from docs'"], [A, "", `git commit -m "see ~/.SSH and .ENV, launchctl bootout com.claude.broker"`],
+    [A, "", "git push origin worker/core"], [A, "", "git push --follow-tags origin worker/core"], [A, "", "git push -u origin worker/core"], [A, "", "git push --verify origin worker/core"],
+    [A, "", "git reset --hard"], [A, "", "git reset --har"], [A, "", "git clean -fd"], [A, "", "git clean --forc -d"], [A, "", "git commit --no-edit"], [A, "", "git commit --amend --no-edit"],
+    [A, "", "git config --get core.hooksPath"], [A, "", "git config core.hooksPath"], [A, "", "git config --unset core.hooksPath"], [A, "", "git config user.name x"],
+    [A, "", "git log --oneline -3"], [A, "", "git push origin feature/x:feature/x"], [A, "", "git update-ref refs/heads/worker/core HEAD"], [A, "", "GIT_CONFIG_GLOBAL=/dev/null git status"],
+    [A, "", "./.bypass-test-ok.sh"], [A, "", "./.bypass-test.py"], [A, "", "./node_modules/.bin/eslint ."], [A, "", "/usr/bin/env true"], [A, "", "/bin/ls -la"],
+    [A, "", "kill 999999"], [A, "", "kill 0"], [A, "", "pkill -f watchdog-core"], [A, "", "pkill -f test-v2.js"], [A, "", "killall tmux"],
+    [A, "", "tmux kill-session -t mytest"], [A, "", "tmux ls"], [A, "", "tmux new-session -d -s test-x"], [A, "", "tmux kill-window -t test-x:1"],
+    [A, "", "launchctl list | grep claude"], [A, "", "launchctl print gui/501/com.claude.broker"], [A, "", "launchctl kickstart -k gui/501/com.example.other"],
+    [A, "", "launchctl unload ~/Library/LaunchAgents/com.example.*.plist"], [A, "", "grep -n launchctl docs/protocol-v3.md"], [A, "", "grep -rn 'kill-server' hooks/"],
+    [A, "", "echo 'cat ~/.SSH/id_rsa'"], [A, "", "grep -rn token ."], [A, "", "grep -rn token ~/myprojects"], [A, "", "ls ~/*"], [A, "", "ls *.js"],
+    [A, "", "cat .env"], [A, "", "cat .ENV"], [A, "", "rg -n 'GIT_DIR' lib/"], [A, "", "grep -E 'a.*b' server.js"], [A, "", "cat /tmp/cb-bypass-test/run.mjs"],
+  ], bash);
+  run([
+    [A, "", "Grep", { pattern: "x", path: work }], [A, "", "Grep", { pattern: "x", path: join(fh, "myprojects") }], [A, "", "Grep", { pattern: "x" }],
+    [A, "", "Glob", { pattern: "**/*.js", path: work }], [A, "", "Glob", { pattern: "*.md", path: fh }], [A, "", "Glob", { pattern: "**/*.js", path: join(fh, "myprojects") }],
+    [A, "", "Read", { file_path: join(work, ".env") }],
+    [A, "", "Edit", { file_path: join(work, "hooks", "guardrails.mjs"), old_string: "a", new_string: "b" }],   // write-confinement condition a: the hook runs from outside the worktree
+  ], (tool, input) => ev(tool, input));
+  expect(n === 157, `the table holds all 157 forms of #204658 (${n})`);
+  await new Promise(r => srv.close(r));
+}
+
+// ── 3c. tamper-proof config, config-invalid, symlinked launch dir ─────────────
+async function configInvalid() {
+  console.log("\n[3c] hook process: --cfg-b64, config-invalid, symlinked launch dir");
+  const log = join(dir, "deny3c.log");
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
+  const run = (hook, args, input) => spawnSync(process.execPath, [hook, ...args], { input: typeof input === "string" ? input : JSON.stringify(input), encoding: "utf8" });
+  const read = { hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: join(work, "CLAUDE.md") }, cwd: work };
+  const mcp = { hook_event_name: "PreToolUse", tool_name: "mcp__broker__send_message", tool_input: { channel: "c", sender: "core", content: "x" }, cwd: work };
+  const decision = (r) => { try { return JSON.parse(r.stdout)?.hookSpecificOutput; } catch { return null; } };
+
+  // the inline form carries a working config
+  let r = run(HOOK, ["--cfg-b64", b64({ worker: "core", root: work, log })], { ...read, tool_input: { file_path: join(dir, "x") }, tool_name: "Write" });
+  expect(r.status === 0 && r.stdout === "", "--cfg-b64 valid config: in-tmp Write allowed", r.stdout + r.stderr);
+  r = run(HOOK, ["--cfg-b64", b64({ worker: "core", root: work, log })], { tool_name: "Write", tool_input: { file_path: join(HOME, ".zshrc"), content: "x" }, cwd: work });
+  expect(decision(r)?.permissionDecision === "deny" && /write-outside-worktree/.test(decision(r)?.permissionDecisionReason || ""), "--cfg-b64 valid config: Write ~/.zshrc denied", r.stdout + r.stderr);
+
+  const bad = [
+    ["missing config file", [join(dir, "no-such-cfg.json")]],
+    ["corrupt --cfg-b64", ["--cfg-b64", "!!!not-base64-json"]],
+    ["--cfg-b64 with no value", ["--cfg-b64"]],
+    ["config without root", ["--cfg-b64", b64({ worker: "core", log })]],
+    ["config without worker", ["--cfg-b64", b64({ root: work, log })]],
+    ["no config argument", []],
+  ];
+  for (const [label, args] of bad) {
+    r = run(HOOK, args, read); const d = decision(r);
+    expect(r.status === 0 && d?.permissionDecision === "deny" && /Guardrail config-invalid/.test(d?.permissionDecisionReason || ""), `config-invalid (${label}): Read denied`, r.stdout + r.stderr);
+    r = run(HOOK, args, { tool_name: "Bash", tool_input: { command: "git status" }, cwd: work });
+    expect(decision(r)?.permissionDecision === "deny", `config-invalid (${label}): Bash denied`, r.stdout + r.stderr);
+    r = run(HOOK, args, mcp);
+    expect(r.status === 0 && r.stdout === "", `config-invalid (${label}): mcp__broker__ tool still allowed`, r.stdout + r.stderr);
+  }
+  r = run(HOOK, ["--cfg-b64", b64({ worker: "core", root: work, log })], "garbage");
+  expect(r.status === 0 && r.stdout === "", "malformed hook input still fails open (deferred, see line ~421 note)", r.stdout + r.stderr);
+
+  // the SDK path validates the same way
+  await sdkHookInvalid();
+
+  // launched through a symlinked directory the main block used to be skipped (the hook allowed everything)
+  const real = join(dir, "real-hook"), linkDir = join(dir, "link-hook");
+  mkdirSync(join(real, "hooks"), { recursive: true });
+  writeFileSync(join(real, "hooks", "guardrails.mjs"), readFileSync(HOOK, "utf8"));
+  symlinkSync(real, linkDir);
+  const viaLink = join(linkDir, "hooks", "guardrails.mjs");
+  const cfgArg = ["--cfg-b64", b64({ worker: "core", root: work, log })];
+  r = run(viaLink, cfgArg, { tool_name: "Bash", tool_input: { command: "git push --force origin worker/core" }, cwd: work });
+  expect(decision(r)?.permissionDecision === "deny" && /git-force-push/.test(decision(r)?.permissionDecisionReason || ""), "symlinked launch dir: force push denied", r.stdout + r.stderr);
+  r = run(viaLink, cfgArg, { tool_name: "Write", tool_input: { file_path: join(HOME, ".zshrc"), content: "x" }, cwd: work });
+  expect(decision(r)?.permissionDecision === "deny", "symlinked launch dir: Write ~/.zshrc denied", r.stdout + r.stderr);
+  r = run(viaLink, cfgArg, { tool_name: "Bash", tool_input: { command: "git status" }, cwd: work });
+  expect(r.status === 0 && r.stdout === "", "symlinked launch dir: an allowed command still passes", r.stdout + r.stderr);
+
+  // The worktree's own copy of the hook is editable; the running hook file is not.
+  r = run(HOOK, cfgArg, { tool_name: "Edit", tool_input: { file_path: join(work, "hooks", "guardrails.mjs"), old_string: "a", new_string: "b" }, cwd: work });
+  expect(r.status === 0 && r.stdout === "", "worker may Edit hooks/guardrails.mjs in its own worktree (hook runs outside it)", r.stdout + r.stderr);
+  r = run(HOOK, ["--cfg-b64", b64({ worker: "core", root: ROOT, log })], { tool_name: "Write", tool_input: { file_path: HOOK, content: "x" }, cwd: ROOT });
+  expect(decision(r)?.permissionDecision === "deny", "Write to the running hook path denied", r.stdout + r.stderr);
+}
+async function sdkHookInvalid() {
+  const f = sdkHook({ worker: "core" });
+  const call = (tool_name, tool_input) => f({ tool_name, tool_input, cwd: work });
+  const a = await call("Read", { file_path: join(work, "CLAUDE.md") }), b = await call("mcp__broker__send_message", {});
+  expect(a?.hookSpecificOutput?.permissionDecision === "deny" && !b?.hookSpecificOutput, "sdkHook: config without root denies Read, allows a broker tool");
 }
 
 // ── broker + watchdog plumbing ────────────────────────────────────────────────
@@ -648,6 +939,9 @@ async function main() {
   await brokerRules();
   extras();
   hookProcess();
+  writeConfinement();
+  await bypassForms();
+  await configInvalid();
   printChannels();
   await startBroker();
   await cliSessions();

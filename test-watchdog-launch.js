@@ -23,23 +23,30 @@
 //     without guardrails; once the context crosses ROTATE_AT_TOKENS the hook hands the session the
 //     ROTATE NOW text (1st, 6th … call); a stale flag from an earlier session is cleared at launch;
 //     ROTATE_AT_TOKENS=0 or a missing hook file = no hook. The SDK runner wires the same hook.
+//   - session cost: at session end one usage-ledger row (runner/usage-ledger.mjs format, launcher
+//     "watchdog", started_at/ended_at) lands in RUNNER_USAGE_DIR and the session-end heartbeat carries
+//     cost_since_start.estimated_usd; no result event or a failed write = WARN, row cost null, exit 0.
+//   - WATCHDOG_USAGE_DIR in the broker env reaches a tmux-launched watchdog (fake tmux that runs the window
+//     command under env -i plus its -e pairs; RUNNER_USAGE_DIR is not forwarded) and the session's ledger row
+//     lands there, while the claude session's env carries neither RUNNER_USAGE_DIR nor WATCHDOG_USAGE_DIR;
+//     RUNNER_USAGE_DIR, when set, still wins; with neither, nothing lands in that dir.
 //
 // Requires a running broker (run-tests.js starts a throwaway one).
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { spawn } from "child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, existsSync, readFileSync, statSync, rmSync, realpathSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, existsSync, readFileSync, readdirSync, statSync, rmSync, realpathSync } from "fs";
 import { startScratchBroker } from "./test-lib-broker.js";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 import { resolveSession, buildQueryOptions } from "./runner/run-worker.mjs";
 import { rotationContext, check as rotationCheck, sdkRotationHook } from "./hooks/rotation.mjs";
 
 const ROOT       = dirname(fileURLToPath(import.meta.url));
-const BROKER_URL = process.env.BROKER_URL || "http://localhost:8080/mcp";
+const BROKER_URL = scratchBrokerUrl();
 const BASE_URL   = BROKER_URL.replace(/\/mcp\/?$/, "");
 const SECRET     = process.env.SHARED_SECRET || "";
 const TAG        = Date.now().toString(36);
@@ -73,6 +80,7 @@ if [[ "\${1:-}" == "--help" ]]; then echo "  --strict-mcp-config   Only use MCP 
 {
   echo "cwd=$(pwd)"
   echo "argv=$*"
+  echo "usageenv=\${RUNNER_USAGE_DIR:-<unset>}|\${WATCHDOG_USAGE_DIR:-<unset>}"
   i=1; while [[ $i -le $# ]]; do
     if [[ "\${!i}" == "--mcp-config" ]]; then j=$((i+1)); echo "mcpcfg=\${!j}"; echo "mcpmode=$(stat -f %Lp "\${!j}" 2>/dev/null || stat -c %a "\${!j}")"; echo "mcpjson=$(cat "\${!j}")"; fi
     i=$((i+1))
@@ -85,6 +93,8 @@ if [[ -n "\${FAKE_POST_STATUS:-}" ]]; then
   curl -s -X POST "$BROKER_URL/messages" -H "Authorization: Bearer $BROKER_SECRET" -H 'content-type: application/json' \\
     -d "{\\"channel\\":\\"$FAKE_POST_STATUS\\",\\"sender\\":\\"backend\\",\\"content\\":\\"{\\\\\\"type\\\\\\":\\\\\\"result\\\\\\",\\\\\\"summary\\\\\\":\\\\\\"PASS — fake session\\\\\\"}\\"}" >/dev/null
 fi
+# FAKE_RESULT: the stream-json result line the session prints last (cost ledger case).
+[[ -n "\${FAKE_RESULT:-}" ]] && echo "$FAKE_RESULT"
 exit 0
 `);
   chmodSync(bin, 0o755);
@@ -128,7 +138,7 @@ function parseDump(p) {
 function runWatchdog({ workDir, inbox, env, extraArgs = [], onSpawn }) {
   return new Promise((resolve) => {
     const p = spawn("bash", [join(ROOT, "watchdog.sh"), "backend", "--work-dir", workDir, "--inbox-channel", inbox, "--once", ...extraArgs], {
-      env: { ...process.env, BROKER_URL: BASE_URL, BROKER_SECRET: SECRET, WATCHDOG_JITTER_MAX: "0", ...env },
+      env: { ...process.env, BROKER_URL: BASE_URL, BROKER_SECRET: SECRET, WATCHDOG_JITTER_MAX: "0", RUNNER_USAGE_DIR: "", WATCHDOG_USAGE_DIR: "" /* an exported fleet ledger dir must not win: rows go to a test's own dir or nowhere */, ...env },
     });
     let out = "";
     if (onSpawn) onSpawn(p);
@@ -275,6 +285,14 @@ async function main() {
     // ── 6. rotation signal ──────────────────────────────────────────────────
     console.log("\n[6] rotation hook: ROTATE NOW delivered into the session after the threshold");
     await rotationChecks(tmp, call, dump, safeChannel);
+
+    // ── 7. session cost: usage-ledger row + session-end cost_since_start ────
+    console.log("\n[7] session cost booked in the usage ledger and on the session-end heartbeat");
+    await costChecks(tmp, call, fake, dump);
+
+    // ── 8. fleet ledger dir: WATCHDOG_USAGE_DIR through start_worker's tmux path ──
+    console.log("\n[8] WATCHDOG_USAGE_DIR forwarded to a tmux watchdog and used for its ledger row");
+    await usageDirChecks(tmp, call, fake, dump);
   } finally {
     for (const ch of [INBOX, STATUS, TELEMETRY, `${NS}-rate-limits`]) await call("purge_channel", { channel: ch }).catch(() => {});
     rmSync(cursorFile, { force: true });
@@ -283,6 +301,50 @@ async function main() {
     rmSync(tmp, { recursive: true, force: true });
     await transport.close();
   }
+}
+
+async function costChecks(tmp, call, fake, dump) {
+  const usageDir = join(tmp, "usage");
+  const rows = () => {
+    if (!existsSync(usageDir)) return [];
+    return readdirSync(usageDir).flatMap(f => readFileSync(join(usageDir, f), "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l)));
+  };
+  const session = async (n, env) => {
+    await call("send_message", { channel: INBOX, sender: "orchestrator", content: JSON.stringify({ type: "task", task_id: `t7-${n}-${TAG}`, from: "orchestrator", to: "backend", subject: "fake 7" }) });
+    return runWatchdog({ workDir: tmp, inbox: INBOX, env: { CLAUDE_BIN: fake, FAKE_DUMP: dump, FAKE_POST_STATUS: STATUS, RUNNER_USAGE_DIR: usageDir,
+      CLAUDE_MODEL: "claude-haiku-4-5-20251001", ...env } });
+  };
+
+  const result = { type: "result", subtype: "success", is_error: false, total_cost_usd: 0.42, num_turns: 3, duration_ms: 1200,
+    session_id: `cost-${TAG}`, usage: { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 300, cache_creation_input_tokens: 40 } };
+  let res = await session(1, { FAKE_RESULT: JSON.stringify(result) });
+  expect(res.code === 0, "watchdog exits 0 with a costed session", res.out.slice(-400));
+  let r = rows();
+  const row = r[0] || {};
+  expect(r.length === 1, "one usage-ledger row booked for the session", JSON.stringify(r));
+  expect(row.v === 1 && row.cost_usd === 0.42 && row.launcher === "watchdog" && row.ns === NS && row.worker === "backend"
+    && row.model === "claude-haiku-4-5-20251001" && row.session_id === `cost-${TAG}` && row.exit_code === 0,
+    "row: runner format, cost_usd 0.42, launcher watchdog, ns/worker/model/session/exit code", JSON.stringify(row));
+  expect(!isNaN(Date.parse(row.started_at)) && !isNaN(Date.parse(row.ended_at)) && row.started_at <= row.ended_at && row.ts === row.ended_at,
+    "row: started_at <= ended_at (= ts)", JSON.stringify(row));
+  r = await call("get_latest_per_sender", { channel: TELEMETRY });
+  expect(/"session-end"/.test(r.text) && /"cost_since_start":\{"estimated_usd":0\.42\}/.test(r.text), "session-end heartbeat carries cost_since_start.estimated_usd 0.42", r.text);
+
+  // No result event: the row still lands with cost null, a WARN, the loop goes on; no cost on the beat.
+  res = await session(2, {});
+  expect(res.code === 0 && /--once: session complete/.test(res.out), "no result line: watchdog still completes and exits 0", res.out.slice(-400));
+  expect(/\[usage-ledger\] WARN: no total_cost_usd/.test(res.out), "missing cost logged as a WARN", res.out.slice(-400));
+  r = rows();
+  expect(r.length === 2 && r[1].cost_usd === null && r[1].launcher === "watchdog", "second row booked with cost_usd null", JSON.stringify(r[1]));
+  r = await call("get_latest_per_sender", { channel: TELEMETRY });
+  expect(/"session-end"/.test(r.text) && !/cost_since_start/.test(r.text), "session-end heartbeat omits cost_since_start when the cost is unknown", r.text);
+
+  // An unusable ledger dir (a file) never fails the session either.
+  const blocked = join(tmp, "usage-is-a-file"); writeFileSync(blocked, "");
+  res = await session(3, { FAKE_RESULT: JSON.stringify(result), RUNNER_USAGE_DIR: blocked });
+  expect(res.code === 0 && /\[usage-ledger\] WARN: usage ledger write failed/.test(res.out), "ledger write failure: WARN, exit 0", res.out.slice(-400));
+  r = await call("get_latest_per_sender", { channel: TELEMETRY });
+  expect(/"cost_since_start":\{"estimated_usd":0\.42\}/.test(r.text), "heartbeat still carries the cost when the ledger write fails", r.text);
 }
 
 async function rotationChecks(tmp, call, dump, safeChannel) {
@@ -351,6 +413,71 @@ async function rotationChecks(tmp, call, dump, safeChannel) {
   expect(r.res.code === 0 && /WARN: rotation hook missing/.test(r.res.out) && !/--settings/.test(r.d.argv || ""), "missing hook file: WARN, session still launches without it", r.res.out.slice(-500));
 }
 
+async function usageDirChecks(tmp, call, fake, dump) {
+  const dir = join(tmp, "tmux-usage"); mkdirSync(dir);
+  const fleetDir = join(dir, "fleet-usage");
+  const stub = join(dir, "stub-watchdog");
+  writeFileSync(stub, `#!/usr/bin/env bash\nenv > "${dir}/$1.env.tmp" && mv "${dir}/$1.env.tmp" "${dir}/$1.env"\n`);
+  // A tmux window gets the tmux server's env, not the broker's: run the window command under env -i plus the -e pairs.
+  const tmux = join(dir, "fake-tmux");
+  writeFileSync(tmux, `#!/usr/bin/env bash
+case "$1" in
+  -V) echo "tmux 3.4" ;;
+  display-message) echo 1 ;;
+  new-window) shift; envs=(); cmd=""
+    while [[ $# -gt 0 ]]; do case "$1" in -t|-n) shift 2 ;; -e) envs+=("$2"); shift 2 ;; *) cmd="$1"; shift ;; esac; done
+    env -i PATH="$PATH" "\${envs[@]}" bash -c "$cmd" ;;
+  *) exit 0 ;;
+esac
+`);
+  chmodSync(stub, 0o755); chmodSync(tmux, 0o755);
+  const cfg = join(dir, "workers.json");
+  writeFileSync(cfg, JSON.stringify([{ name: "ud-tmux", ns: "udx", args: ["ud-tmux"] }]));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(WATCHDOG|BROKER|ORCHESTRATOR_TOKEN|RUNNER)_?/.test(k) && !["PORT", "DB_PATH", "ADMIN_SECRET"].includes(k)));
+  const bsecret = `${SECRET || "s"}-ud`;
+  let log = "", forwarded = null;
+  const h = await startScratchBroker({ root: ROOT, onData: d => { log += d; }, env: (port) => ({ ...env, DOTENV_CONFIG_PATH: "/dev/null", PORT: String(port), DB_PATH: join(dir, "b.db"),
+      SHARED_SECRET: bsecret, BROKER_SECRET: bsecret, WATCHDOG_BIN: stub, WORKERS_CONFIG: cfg, WORKERS_LOG_DIR: join(dir, "logs"), PRUNE_EXEMPT: "",
+      WORKERS_TMUX_SESSION: "ud-test", TMUX_BIN: tmux, WATCHDOG_USAGE_DIR: fleetDir, RUNNER_USAGE_DIR: join(dir, "not-forwarded") }) });
+  try {
+    let up = false;
+    for (let i = 0; i < 60 && !up; i++) { try { up = (await fetch(`${h.base}/health`)).ok; } catch {} if (!up) await new Promise(r => setTimeout(r, 150)); }
+    if (!expect(up, "scratch broker (tmux mode, fake tmux) started", log.slice(-600))) return;
+    const r = await fetch(`${h.base}/workers/ud-tmux/start`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${bsecret}` }, body: "{}" });
+    const p = join(dir, "ud-tmux.env");
+    for (let i = 0; i < 50 && !existsSync(p); i++) await new Promise(r => setTimeout(r, 100));
+    const e = {};
+    if (existsSync(p)) for (const l of readFileSync(p, "utf8").split("\n")) { const i = l.indexOf("="); if (i > 0) e[l.slice(0, i)] = l.slice(i + 1); }
+    expect(r.status === 200 && e.WATCHDOG_NAMESPACE === "udx", "start_worker launched the stub through the tmux path", `${r.status} ${JSON.stringify(e).slice(0, 300)} ${log.slice(-300)}`);
+    forwarded = e.WATCHDOG_USAGE_DIR ?? null;
+    expect(forwarded === fleetDir, "WATCHDOG_USAGE_DIR from the broker env reaches the tmux watchdog", JSON.stringify(e.WATCHDOG_USAGE_DIR));
+    expect(!("RUNNER_USAGE_DIR" in e), "RUNNER_USAGE_DIR (not WATCHDOG_-prefixed) is not forwarded", e.RUNNER_USAGE_DIR);
+  } finally {
+    h.proc.kill("SIGTERM");
+  }
+  if (!forwarded) return;
+
+  const rowsIn = (d) => existsSync(d) ? readdirSync(d).flatMap(f => readFileSync(join(d, f), "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l))) : [];
+  const result = { type: "result", subtype: "success", is_error: false, total_cost_usd: 0.17, num_turns: 1, duration_ms: 100, session_id: `ud-${TAG}`,
+    usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } };
+  const session = async (n, env) => {
+    await call("send_message", { channel: INBOX, sender: "orchestrator", content: JSON.stringify({ type: "task", task_id: `t8-${n}-${TAG}`, from: "orchestrator", to: "backend", subject: "fake 8" }) });
+    return runWatchdog({ workDir: tmp, inbox: INBOX, env: { CLAUDE_BIN: fake, FAKE_DUMP: dump, FAKE_POST_STATUS: STATUS, CLAUDE_MODEL: "claude-haiku-4-5-20251001",
+      FAKE_RESULT: JSON.stringify(result), RUNNER_USAGE_DIR: "", WATCHDOG_USAGE_DIR: "", ...env } });
+  };
+  let res = await session(1, { WATCHDOG_USAGE_DIR: forwarded });
+  let rows = rowsIn(fleetDir);
+  const usageEnv = parseDump(dump).usageenv;
+  expect(usageEnv === "<unset>|<unset>", "the claude session sees neither RUNNER_USAGE_DIR nor WATCHDOG_USAGE_DIR (passed as --usage-dir, not exported)", usageEnv);
+  expect(res.code === 0 && rows.length === 1 && rows[0].cost_usd === 0.17 && rows[0].launcher === "watchdog" && rows[0].session_id === `ud-${TAG}`,
+    "the forwarded WATCHDOG_USAGE_DIR is where the session-end ledger row lands", JSON.stringify(rows) + res.out.slice(-300));
+  const runnerDir = join(dir, "runner-usage");
+  res = await session(2, { WATCHDOG_USAGE_DIR: forwarded, RUNNER_USAGE_DIR: runnerDir });
+  expect(res.code === 0 && rowsIn(runnerDir).length === 1 && rowsIn(fleetDir).length === 1, "RUNNER_USAGE_DIR set: it wins over WATCHDOG_USAGE_DIR", JSON.stringify(rowsIn(runnerDir)));
+  res = await session(3, {});
+  expect(res.code === 0 && rowsIn(fleetDir).length === 1 && rowsIn(runnerDir).length === 1, "neither set: nothing lands in either dir (unchanged fallback)", res.out.slice(-300));
+}
+
 // A scratch broker (own port, DB, workers config) whose WATCHDOG_BIN is a stub that dumps its env.
 async function spawnEnvCheck(tmp) {
   const dir = join(tmp, "spawn-env"); mkdirSync(dir);
@@ -388,6 +515,28 @@ async function spawnEnvCheck(tmp) {
     expect(a.e.WATCHDOG_MCP_SERVERS === '["tally"]', "entry mcp_servers → WATCHDOG_MCP_SERVERS", a.e.WATCHDOG_MCP_SERVERS);
     const b = await dumpOf("se-plain");
     expect(b.e.WATCHDOG_MCP_SERVERS === "", "entry without mcp_servers: WATCHDOG_MCP_SERVERS empty, the broker env's value does not leak", JSON.stringify(b.e.WATCHDOG_MCP_SERVERS));
+
+    // guardrails.enabled (per-entry opt-out): importing lib/workers.js opens DB_PATH, so point it at a scratch file first.
+    process.env.DB_PATH = join(tmp, "entry-env.db");
+    const { entryToolsEnv } = await import("./lib/workers.js");
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warns.push(a.join(" "));
+    const envOf = (guardrails) => entryToolsEnv({ name: "w", ...(guardrails === undefined ? {} : { guardrails }) });
+    let eFalse, eAbsent, eTrue, eBad, eBoth, warnsBad;
+    try {
+      eFalse = envOf({ enabled: false }); eAbsent = envOf(undefined); eTrue = envOf({ enabled: true });
+      const before = warns.length;
+      eBad = envOf({ enabled: "no" }); warnsBad = warns.slice(before);
+      eBoth = envOf({ enabled: false, extra_deny: ["\\bnpm publish\\b"] });
+    } finally { console.warn = origWarn; }
+    expect(eFalse.WATCHDOG_GUARDRAILS === "0", "guardrails.enabled=false → WATCHDOG_GUARDRAILS='0'", JSON.stringify(eFalse));
+    expect(!("WATCHDOG_GUARDRAILS" in eAbsent), "no guardrails key → no WATCHDOG_GUARDRAILS (namespace opt-in decides)", JSON.stringify(eAbsent));
+    expect(!("WATCHDOG_GUARDRAILS" in eTrue), "guardrails.enabled=true → no WATCHDOG_GUARDRAILS key", JSON.stringify(eTrue));
+    expect(!("WATCHDOG_GUARDRAILS" in eBad) && warnsBad.length === 1 && /guardrails\.enabled must be a boolean/.test(warnsBad[0]),
+      "non-boolean guardrails.enabled → one warning, no WATCHDOG_GUARDRAILS key", JSON.stringify({ eBad, warnsBad }));
+    expect(eBoth.WATCHDOG_GUARDRAILS === "0" && eBoth.WATCHDOG_GUARDRAILS_EXTRA_DENY === JSON.stringify(["\\bnpm publish\\b"]),
+      "enabled=false with extra_deny → both WATCHDOG_GUARDRAILS and WATCHDOG_GUARDRAILS_EXTRA_DENY", JSON.stringify(eBoth));
   } finally {
     broker.kill("SIGTERM");
   }

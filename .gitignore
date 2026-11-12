@@ -38,3 +38,9 @@ backups/
 
 # Generated retro output (retro/retro.mjs --envelope)
 retro/out/
+
+# fleet usage ledger written by watchdog.sh / run-worker.mjs (WATCHDOG_USAGE_DIR)
+ops/usage/
+
+# test-guardrail-hooks.js in-repo fixture (swept at suite start, removed on exit)
+.guardrails-test-*/

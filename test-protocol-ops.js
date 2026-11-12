@@ -10,14 +10,14 @@
  *   get_task_ledger (derived per-task state)
  *   schemas/notes.json on a <ns>-notes channel
  *
- * Runs against BROKER_URL (default http://localhost:8080/mcp) with SHARED_SECRET.
+ * Runs against BROKER_URL (set by run-tests.js; no default) with SHARED_SECRET.
  * Uses throwaway channels prefixed "tpo-<run>-" and purges them at the end.
  */
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-const BROKER_URL = process.env.BROKER_URL || "http://localhost:8080/mcp";
+const BROKER_URL = scratchBrokerUrl();
 const HTTP       = BROKER_URL.replace(/\/mcp$/, "");
 const SECRET     = process.env.SHARED_SECRET || "";
 const RUN        = Date.now().toString(36);

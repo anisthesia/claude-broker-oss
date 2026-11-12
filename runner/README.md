@@ -208,6 +208,7 @@ ORCHESTRATION_LOOP_NAMESPACES=cb BROKER_URL=http://localhost:8080 BROKER_SECRET=
 | `--reviewer` / `--sender` | `reviewer` / `orchestrator` | review inbox suffix, sender of released and review tasks; only a `held-task` stored by `--sender` (and `from` it) into a configured `<ns>-<task.to>` inbox is released, any other wakes `held-refused` |
 | `--review-head <ref>` | `ORCHESTRATION_LOOP_REVIEW_HEAD`, else unset | branch the sprint-close review diffs; unset = no review is dispatched, the loop wakes `ready-for-review` instead |
 | `--review-base <ref>` | `main` | base of the sprint-close review |
+| `--wake-idle` | off | also wake once per worker that went idle (all its sprint tasks done/skipped, nothing parked for it) while the sprint is still open |
 
 Loop mode exits 0 at the first tick that has a wake, with one JSON line per decision on stdout
 (`{"ns","wake","id","task_id","channel","line"}`), so it runs as the orchestrator's background watcher: the
@@ -218,7 +219,24 @@ First run with no state file and no `--since-id`: the sprint marker is the lates
 dispatch in the ledger and the result baseline is the newest id on `<ns>-status`, so results that are
 already there never wake. Open questions and undecided plans wake regardless of age.
 
-Tests: `node test-orchestration-loop.js` (own scratch broker on a free port, stub `WATCHDOG_BIN`).
+An interactive orchestrator runs it through `runner/orchestrator-watch.sh <ns> [flags]` (Bash
+`run_in_background`). That script sources the broker `.env` and `~/.config/claude-broker/orchestrator.token`,
+uses `VERIFY_NODE_BIN`, defaults to `--wake-idle` and logs stderr to `~/.claude-broker/orchestrate-<ns>.log`.
+
+Tests: `node test-orchestration-loop.js` (own scratch broker on a free port, stub `WATCHDOG_BIN`);
+`--wake-idle` is in `node test-orchestrator-rotation.js`.
+
+## Verifier setup step (`verify-result.mjs --setup`)
+
+A namespace whose checks need installed dependencies gives the verifier a setup command: `--setup "<cmd>"`
+or `VERIFY_SETUP=<cmd>` (timeout `--setup-timeout-s` / `VERIFY_SETUP_TIMEOUT_S`, default 600). It runs once per
+verification in the scratch worktree, before any check, with the checks' scrubbed environment plus `VERIFY_REPO`,
+`VERIFY_WORKTREE` and `VERIFY_SHA`. Set it in the verifier's launchd plist (`ProgramArguments` or
+`EnvironmentVariables`) and nowhere else: it is deliberately not read from a manifest, a dispatch, a result or the
+repo, since it runs with the verifier's privileges. A failed, timed-out or unspawnable setup runs no check and
+records every check `ENV` with `env_reason: setup-failed` (`verified: null`, retried like any ENV, never a FAIL).
+Without it nothing changes. Details: `docs/protocol-v3.md`, *Harness-verified checks*. Tests: `node test-verified-checks.js`
+(section 20, via `node run-tests.js`).
 
 ## Spend patrol (`spend-patrol.mjs`)
 

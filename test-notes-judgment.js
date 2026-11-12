@@ -15,7 +15,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 import { envFileValue } from "./setup.js";
 
 function manifest(ns, judgeMode) {
@@ -249,7 +249,7 @@ export async function caJudgeManifest({ BROKER_URL, SECRET, assert }) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   let failed = 0, passed = 0;
   const assert = (c, label, detail = "") => { if (c) { passed++; console.log(`  ✓ ${label}`); } else { failed++; console.error(`  ✗ ${label}: ${detail || "assertion failed"}`); } };
-  notesJudgmentGuard({ RUN: Date.now(), BROKER_URL: process.env.BROKER_URL || "http://localhost:8080/mcp", SECRET: process.env.SHARED_SECRET || "", assert })
+  notesJudgmentGuard({ RUN: Date.now(), BROKER_URL: scratchBrokerUrl(), SECRET: process.env.SHARED_SECRET || "", assert })
     .then(() => { console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0); })
     .catch((e) => { console.error("[FATAL]", e); process.exit(1); });
 }

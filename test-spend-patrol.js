@@ -2,13 +2,20 @@
 // (free port, temp DB) and a temp usage-ledger dir seeded with 8 days of rows:
 //   1. decide(): ok at 1x, finding above 3x, question at >= 10x, below-floor, no baseline (none / zero average)
 //   2. telemetry: an hour's spend is the per-session delta of cumulative cost_since_start, never a sum of
-//      totals; a session that has a ledger row is not counted again
+//      totals; a session that has a ledger row is not counted again; an in-flight session with a single
+//      heartbeat counts from it (prorated from the worker's last session end when one is known), not as 0
+//   2b. ledger: a session spanning several hours is spread over them by duration (started_at, else
+//      duration_ms), not booked whole in its end hour
 //   3. empty SPEND_PATROL_NAMESPACES: exit 0, nothing read or posted
 //   4. --dry-run: prints the table with per-ns coverage (history days, sources), posts nothing
 //   5. live run: 1x silent; 3.5x one finding on <ns>-notes (valid against schemas/notes.json); 12x a finding
 //      plus a question on <ns>-orchestrator (valid against the orchestrator-inbox shape); under 7 days of
 //      history, a zero average and a jump under the $ floor all stay silent
 //   6. dedupe: a rerun for the same hour posts nothing new
+//   7. identity: a watchdog whose WORKER_AS differs from WORKER_KEY (workers/code-reviewer on <ns>-reviewer) books the
+//      ledger row as 'reviewer' and heartbeats as 'code-reviewer' with context.ledger_worker 'reviewer'; the patrol
+//      matches ledger ends on either name, and heartbeats without the field behave as before (also in 2); its
+//      session-end beat carries context.started_at, which the patrol uses to prorate an unbounded session
 // Nothing reaches the live broker: BROKER_*, PORT, WATCHDOG_* and SPEND_PATROL_* are scrubbed.
 import { spawnSync } from "child_process";
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync } from "fs";
@@ -56,11 +63,74 @@ console.log("\n2. telemetry deltas");
   const d = telemetryDeltas([hb("s1", -10, 5), hb("s1", 10, 5.2), hb("s1", 50, 5.5), hb("s2", 20, 1), hb("s2", 40, 1.75), hb("s3", 30, 9), hb("s4", 70, 99)], H, H + HOUR, new Set(["s3"]));
   const by = Object.fromEntries(d.map(x => [x.key, x.usd]));
   expect(Math.abs(by.s1 - 0.5) < 1e-9, "a session alive before the hour: latest in hour minus latest before (5.5 - 5)", by);
-  expect(Math.abs(by.s2 - 0.75) < 1e-9, "a session started in the hour: latest minus earliest in hour", by);
+  expect(Math.abs(by.s2 - 1.75) < 1e-9, "a session first seen in the hour, no earlier bound: its whole cost so far (1.75)", by);
   expect(!("s3" in by), "a session that has a ledger row is skipped", by);
   expect(!("s4" in by), "a heartbeat after the hour is ignored", by);
   const r = evaluate({ ns: "t", ledgerRows: [], telemetry: d, hourStart: H });
-  expect(Math.abs(r.spend_usd - 1.25) < 1e-9 && r.coverage.sources.includes("telemetry"), "hour spend = sum of deltas (1.25), not of totals (6.5+)", r);
+  expect(Math.abs(r.spend_usd - 2.25) < 1e-9 && r.coverage.sources.includes("telemetry"), "hour spend = sum of per-session spends (2.25), not of totals (6.5+)", r);
+
+  // In-flight session, one upserted row (no beat before the hour, no end row): estimated from that row, not 0.
+  // The worker's previous session ended 30 min before the hour, so $3 over 30+30 min puts $1.50 in the hour.
+  const end = { sender: "u", content: { type: "heartbeat", from: "u", ts: new Date(H - 30 * 60000).toISOString(), activity: { state: "session-end", exit_code: 0 } } };
+  const live = (usd) => ({ sender: "u", content: { type: "heartbeat", from: "u", ts: new Date(H + 30 * 60000).toISOString(), activity: { state: "working" }, cost_since_start: { estimated_usd: usd } } });
+  let f = telemetryDeltas([live(2)], H, H + HOUR);
+  expect(f.length === 1 && Math.abs(f[0].usd - 2) < 1e-9, "in-flight session, single heartbeat, no bound: counted at its cost_since_start ($2), not 0", f);
+  f = telemetryDeltas([end, live(3)], H, H + HOUR);
+  expect(f.length === 1 && Math.abs(f[0].usd - 1.5) < 1e-9, "in-flight session bounded by the worker's last session-end beat: prorated ($3 → $1.50)", f);
+  f = telemetryDeltas([live(3)], H, H + HOUR, new Set(), new Map([["u", [H - 30 * 60000]]]));
+  expect(f.length === 1 && Math.abs(f[0].usd - 1.5) < 1e-9, "the bound may come from the worker's last ledger row instead", f);
+
+  // Name mismatch (cb-reviewer = workers/code-reviewer, namespace not on role URLs): the ledger books the session under
+  // WORKER_AS 'reviewer', heartbeats go out as WORKER_KEY 'code-reviewer' with context.ledger_worker 'reviewer'.
+  const rv = (usd, ctx = { ledger_worker: "reviewer" }) => ({ sender: "code-reviewer", content: { type: "heartbeat", from: "code-reviewer",
+    ts: new Date(H + 30 * 60000).toISOString(), context: { size_tokens: 1, ...ctx }, activity: { state: "working" }, cost_since_start: { estimated_usd: usd } } });
+  const ledgerEnd = new Map([["reviewer", [H - 30 * 60000]]]);
+  f = telemetryDeltas([rv(3)], H, H + HOUR, new Set(), ledgerEnd);
+  expect(f.length === 1 && Math.abs(f[0].usd - 1.5) < 1e-9, "WORKER_AS ≠ WORKER_KEY: ledger_worker matches the ledger row's worker, cost prorated ($3 → $1.50), no whole-cost spike", f);
+  f = telemetryDeltas([rv(3, {})], H, H + HOUR, new Set(), ledgerEnd);
+  expect(f.length === 1 && Math.abs(f[0].usd - 3) < 1e-9, "an old heartbeat without ledger_worker behaves as before (no bound under its sender: $3)", f);
+  f = telemetryDeltas([rv(3, {})], H, H + HOUR, new Set(), new Map([["code-reviewer", [H - 30 * 60000]]]));
+  expect(f.length === 1 && Math.abs(f[0].usd - 1.5) < 1e-9, "a ledger row under the heartbeat sender still bounds it", f);
+  f = telemetryDeltas([{ ...rv(3), content: { ...rv(3).content, session_id: "rv-1" } }, { ...rv(4), content: { ...rv(4).content, session_id: "rv-1", context: {}, ts: new Date(H + 45 * 60000).toISOString() } }],
+    H, H + HOUR, new Set(), ledgerEnd);
+  expect(f.length === 1 && Math.abs(f[0].usd - 4 * 45 / 75) < 1e-9, "the alias on any of the session's beats is enough ($4 over 75 min, 45 in the hour)", f);
+
+  // context.started_at (watchdog session launch): an unbounded in-flight session is prorated over started_at..beat.
+  const sa = (usd, startedMs) => ({ sender: "u", content: { type: "heartbeat", from: "u", session_id: "sa-1", ts: new Date(H + 30 * 60000).toISOString(),
+    context: startedMs === undefined ? {} : { started_at: typeof startedMs === "string" ? startedMs : new Date(startedMs).toISOString() },
+    activity: { state: "working" }, cost_since_start: { estimated_usd: usd } } });
+  f = telemetryDeltas([sa(3, H - 90 * 60000)], H, H + HOUR);
+  expect(f.length === 1 && Math.abs(f[0].usd - 0.75) < 1e-9, "started_at 08:30, beat 09:30, no other bound: $3 prorated over 2h → $0.75 in the hour", f);
+  f = telemetryDeltas([sa(3, H + 10 * 60000)], H, H + HOUR);
+  expect(f.length === 1 && Math.abs(f[0].usd - 3) < 1e-9, "started_at inside the hour: the whole $3 lands in it", f);
+  f = telemetryDeltas([sa(3)], H, H + HOUR);
+  expect(f.length === 1 && Math.abs(f[0].usd - 3) < 1e-9, "no started_at: unchanged ($3 whole, as before)", f);
+  f = telemetryDeltas([sa(3, H - 30 * 60000)], H, H + HOUR, new Set(), new Map([["u", [H - 90 * 60000]]]));
+  expect(f.length === 1 && Math.abs(f[0].usd - 1.5) < 1e-9, "started_at (08:30) is tighter than an earlier session end (07:30): $3 over 1h → $1.50", f);
+  f = telemetryDeltas([sa(3, H - 90 * 60000)], H, H + HOUR, new Set(), new Map([["u", [H - 30 * 60000]]]));
+  expect(f.length === 1 && Math.abs(f[0].usd - 1.5) < 1e-9, "a later prior end still wins over an older started_at (max of the bounds)", f);
+  f = telemetryDeltas([sa(3, "garbage")], H, H + HOUR);
+  expect(f.length === 1 && Math.abs(f[0].usd - 3) < 1e-9, "an unparseable started_at is ignored", f);
+}
+
+// ── 2b. ledger proration ──────────────────────────────────────────────────────
+console.log("\n2b. ledger: a session's cost spread over its hours");
+{
+  const H0 = Date.parse("2026-10-20T09:00:00Z");
+  const iso = (ms) => new Date(ms).toISOString();
+  const d = mkdtempSync(join(tmpdir(), "spend-prorate-"));
+  // $6 over 08:30 → 10:30 (watchdog row, started_at): 0.5h, 1h, 0.5h → $1.50, $3, $1.50.
+  // $2 over 08:45 → 09:15 (sdk row, duration_ms only): $1 + $1.  $0.7 with no span: all in its end hour.
+  writeFileSync(join(d, "2026-10-20.jsonl"), [
+    { v: 1, ts: iso(H0 + 90 * 60000), started_at: iso(H0 - 30 * 60000), source: "claude", ref: "p1", ns: "pr", worker: "w", session_id: "p1", cost_usd: 6, launcher: "watchdog" },
+    { v: 1, ts: iso(H0 + 15 * 60000), duration_ms: 30 * 60000, source: "claude", ref: "p2", ns: "pr", worker: "w", session_id: "p2", cost_usd: 2, launcher: "sdk" },
+    { v: 1, ts: iso(H0 + 50 * 60000), source: "claude", ref: "p3", ns: "pr", worker: "w", session_id: "p3", cost_usd: 0.7, launcher: "sdk" },
+  ].map(x => JSON.stringify(x)).join("\n") + "\n");
+  const lr = readLedger([d]).rows;
+  const at = (h) => evaluate({ ns: "pr", ledgerRows: lr, hourStart: h }).ledger_usd;
+  expect(at(H0 - HOUR) === 2.5 && at(H0) === 4.7 && at(H0 + HOUR) === 1.5,
+    "spanning session prorated by duration, not booked in its end hour (08h $2.50, 09h $4.70, 10h $1.50; end-hour booking gives 0 / 2.7 / 6)", { "08": at(H0 - HOUR), "09": at(H0), "10": at(H0 + HOUR) });
+  rmSync(d, { recursive: true, force: true });
 }
 
 // ── fixtures: ledger dir ──────────────────────────────────────────────────────
@@ -190,6 +260,53 @@ try {
       const m = [...await messages(`${NS[k]}-notes`), ...await messages(`${NS[k]}-orchestrator`)];
       expect(m.length === 0, `${k}: no alert`, m);
     }
+  }
+
+  // ── 7. watchdog: ledger row and heartbeat name the same worker for the patrol ──
+  console.log("\n7. watchdog identity: ledger worker vs heartbeat sender");
+  {
+    const wd = join(dir, "wd"), usage = join(dir, "wd-usage");
+    mkdirSync(join(wd, "workers", "code-reviewer"), { recursive: true });
+    mkdirSync(join(wd, "workers", "core"), { recursive: true });
+    const fake = join(dir, "fake-claude");
+    writeFileSync(fake, `#!/usr/bin/env bash
+if [[ "\${1:-}" == "--help" ]]; then echo "  --strict-mcp-config"; exit 0; fi
+echo "$FAKE_RESULT"
+exit 0
+`, { mode: 0o755 });
+    const WNS = `wk${TAG}`;
+    const runWd = async (workerPath, inbox, sid) => {
+      await post(inbox, "orchestrator", { type: "task", task_id: `${inbox}-t`, from: "orchestrator", to: "x", subject: "s" });
+      const result = { type: "result", subtype: "success", is_error: false, total_cost_usd: 0.25, num_turns: 1, duration_ms: 10, session_id: sid,
+        usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } };
+      return spawnSync("bash", [join(ROOT, "watchdog.sh"), workerPath, "--work-dir", wd, "--inbox-channel", inbox, "--once"], {
+        env: cleanEnv({ BROKER_URL: BASE, BROKER_SECRET: SECRET, WATCHDOG_JITTER_MAX: "0", RUNNER_USAGE_DIR: usage, CLAUDE_BIN: fake,
+          FAKE_RESULT: JSON.stringify(result), CLAUDE_MODEL: "claude-haiku-4-5-20251001", WORKERS_TMUX_SESSION: "", TMUX_BIN: "" }),
+        encoding: "utf8", timeout: 90000 });
+    };
+    let w = await runWd("workers/code-reviewer", `${WNS}-reviewer`, `rv-${TAG}`);
+    expect(w.status === 0, "watchdog (workers/code-reviewer on <ns>-reviewer) exits 0", (w.stdout + w.stderr).slice(-800));
+    w = await runWd("workers/core", `${WNS}-core`, `co-${TAG}`);
+    expect(w.status === 0, "watchdog (workers/core on <ns>-core) exits 0", (w.stdout + w.stderr).slice(-800));
+    const led = readLedger([usage]).rows.filter(r => r.ns === WNS);
+    const beats = (await messages(`${WNS}-telemetry`)).filter(m => m.content?.activity?.state === "session-end");
+    const rvRow = led.find(r => r.session_id === `rv-${TAG}`), rvBeat = beats.find(b => b.sender === "code-reviewer");
+    expect(rvRow?.worker === "reviewer" && rvBeat?.content.from === "code-reviewer" && rvBeat.content.context?.ledger_worker === "reviewer",
+      "mismatch: ledger row under WORKER_AS 'reviewer', heartbeat as 'code-reviewer' carrying context.ledger_worker 'reviewer'", { rvRow, rvBeat });
+    const sa7 = rvBeat?.content.context?.started_at;
+    expect(typeof sa7 === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(sa7) && Date.parse(sa7) <= Date.parse(rvBeat.content.ts),
+      "session-end beat with a cost carries context.started_at (ISO 8601 UTC, at or before the beat)", rvBeat?.content);
+    const coBeat = beats.find(b => b.sender === "core");
+    expect(coBeat && !("ledger_worker" in (coBeat.content.context || {})), "no mismatch (workers/core on <ns>-core): no ledger_worker field", coBeat);
+    // The patrol keys the reviewer's ledger end on 'reviewer'; its next in-flight beat (as emitted) is bounded by it.
+    const end = typeof rvRow?.ts === "number" ? rvRow.ts : Date.parse(rvRow?.ts);
+    const priorEnds = new Map(); for (const r of led) if (r.worker) priorEnds.set(r.worker, [...(priorEnds.get(r.worker) || []), r.ts]);
+    const flight = { sender: "code-reviewer", content: { ...rvBeat?.content, session_id: "rv-next", ts: new Date(end + 60 * 60000).toISOString(),
+      activity: { state: "working" }, cost_since_start: { estimated_usd: 2 } } };
+    const hs = Math.floor((end + 60 * 60000) / HOUR) * HOUR; // the hour the in-flight beat falls in; the ledger end is before it
+    const d = telemetryDeltas([flight], hs, hs + HOUR, new Set(), priorEnds);
+    const want = 2 * (end + 60 * 60000 - hs) / (60 * 60000);
+    expect(d.length === 1 && Math.abs(d[0].usd - want) < 1e-6 && d[0].usd < 2, "patrol: the real heartbeat shape + ledger rows bound the reviewer's next session (no whole-cost spike)", { d, want });
   }
 
   // ── 6. dedupe ──────────────────────────────────────────────────────────────

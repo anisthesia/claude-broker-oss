@@ -8,9 +8,9 @@ import { readFileSync, mkdtempSync, rmSync } from "fs";
 import { spawnSync } from "child_process";
 import { tmpdir } from "os";
 import { join } from "path";
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 
-const BROKER_URL = process.env.BROKER_URL || "http://localhost:8080/mcp";
+const BROKER_URL = scratchBrokerUrl();
 const SECRET     = process.env.SHARED_SECRET || "";
 
 const RUN_TAG = Date.now().toString(36);
@@ -141,6 +141,80 @@ async function main() {
   expect(/schema compile error 'zz-broken'.*rejecting \(strict\)/.test(pr.stderr || "") && /schema compile error 'zz-broken-warn'.*accepting messages unvalidated/.test(pr.stderr || ""),
     "compile errors are logged (strict: rejecting, warn: accepting)", pr.stderr);
   rmSync(dir, { recursive: true, force: true });
+
+  console.log("\n[step 9] telemetry replay: real heartbeat shapes vs the repo *-telemetry schemas (private DB, in-process)");
+  // Shapes are scrubbed copies of broker.db rows (ca-telemetry #187498, mg-telemetry #188422: what watchdog.sh
+  // emit_heartbeat posts, incl. context.model_reason) plus the in-session shape the ca role files document
+  // (activity.last_action). cb was clean and must stay exactly as strict as before.
+  const hbDir = mkdtempSync(join(tmpdir(), "hb-replay-"));
+  const hbProbe = `
+    import { readFileSync } from "node:fs";
+    import { db } from "./lib/db.js";
+    import { validateContent } from "./lib/validate.js";
+    const put = db.prepare("INSERT INTO channel_schemas (channel, schema, strict, updated_at) VALUES (?,?,?,?)");
+    for (const ns of ["cb", "ca"]) put.run(ns + "-telemetry", readFileSync("schemas/" + ns + "-telemetry.json", "utf8"), 1, Date.now());
+    put.run("zz-base-hb", readFileSync("schemas/base/heartbeat.json", "utf8"), 1, Date.now());
+    const ctx = { size_tokens: 61902, cache_read: 61378, cache_create: 522, tier_threshold_pct: 41, rotation_recommended: false };
+    const wd = { type: "heartbeat", from: "judge", ts: "2026-10-31T02:52:02Z", model: "claude-opus-5-5", session_id: "e6e382a3-4c1e-4776-b116-67113ebab837",
+      context: { ...ctx, model_reason: "pinned" }, activity: { state: "session-end", exit_code: 0 } };
+    const backoff = { ...wd, activity: { state: "idle-polling" }, context: { ...ctx, backoff: { reason: "api-unreachable", attempt: 2, delay_s: 30, resume_at: "2026-10-31T03:00:00Z" } } };
+    const lastAction = { ...wd, activity: { state: "working", current_task_id: null, last_action: "ran test-v2" } };
+    const bogus = { ...wd, activity: { state: "working", bogus_key: 1 } };
+    const out = {};
+    for (const ch of ["cb", "ca"].map(n => n + "-telemetry")) {
+      out[ch] = [wd, backoff, lastAction, bogus].map(m => validateContent(ch, JSON.stringify(m)).ok);
+    }
+    out.base = [wd, backoff, lastAction, bogus].map(m => validateContent("zz-base-hb", JSON.stringify(m)).ok);
+    console.log("RESULT " + JSON.stringify(out));`;
+  const hp = spawnSync(process.execPath, ["--input-type=module", "-e", hbProbe], { cwd: process.cwd(), encoding: "utf-8", env: { ...process.env, DB_PATH: join(hbDir, "h.db") } });
+  let hb = null;
+  try { hb = JSON.parse(((hp.stdout || "").split("\n").find(l => l.startsWith("RESULT ")) || "").slice(7)); } catch {}
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  expect(hb !== null, "telemetry replay probe ran", hp.stdout + hp.stderr);
+  if (hb) {
+    // columns: [watchdog session-end, watchdog context.backoff, activity.last_action, unknown activity key]
+    expect(eq(hb["cb-telemetry"], [true, true, false, false]), "cb-telemetry unchanged: watchdog shapes pass, last_action and unknown keys still rejected", JSON.stringify(hb["cb-telemetry"]));
+    expect(eq(hb["ca-telemetry"], [true, true, true, false]), "ca-telemetry accepts activity.last_action, still rejects unknown activity keys", JSON.stringify(hb["ca-telemetry"]));
+    expect(eq(hb.base, [true, true, true, true]), "base/heartbeat stays open (model_reason, backoff, last_action, extra activity keys)", JSON.stringify(hb.base));
+  }
+  rmSync(hbDir, { recursive: true, force: true });
+
+  console.log("\n[step 10] reviewer-inbox accepts a dispatch_task-shaped envelope (private DB, in-process)");
+  const rvDir = mkdtempSync(join(tmpdir(), "rv-envelope-"));
+  const rvProbe = `
+    import { readFileSync } from "node:fs";
+    import { db } from "./lib/db.js";
+    import { validateContent } from "./lib/validate.js";
+    db.prepare("INSERT INTO channel_schemas (channel, schema, strict, updated_at) VALUES (?,?,?,?)")
+      .run("cb-reviewer", readFileSync("schemas/reviewer-inbox.json", "utf8"), 1, Date.now());
+    const body = { base: "main", head: "worker/core", checklist: ["diff base..head"] };
+    // every field dispatch_task can emit (lib/tools/typed.js), with the types its zod schema gives them
+    const typed = { type: "task", task_id: "cb-2026-11-04-review-x", from: "orchestrator", to: "reviewer", subject: "Review sprint close",
+      context: "why", background: "deeper", scope: "small", depends_on: ["cb-2026-11-04-a"], files: { read: ["a.js"], write: [] },
+      constraints: ["do not write"], checks: [{ name: "test", run: "node run-tests.js", pass_condition: "all pass" }],
+      acceptance_criteria: ["0 blocking"], result_template: { summary: "APPROVE" }, plan_required: false, refs: ["main@312eb2c"], body };
+    const v = (m) => validateContent("cb-reviewer", JSON.stringify(m)).ok;
+    console.log("RESULT " + JSON.stringify([
+      v(typed),
+      v({ ...typed, surprise: 1 }),
+      v({ ...typed, body: { ...body, extra: 1 } }),
+      v({ ...typed, body: { base: "main", head: "HEAD" } }),
+      v({ ...typed, scope: "huge" }),
+      v({ type: "task", task_id: "cb-2026-11-04-review-y", from: "orchestrator", to: "reviewer", subject: "Legacy shape", body }),
+    ]));`;
+  const rp = spawnSync(process.execPath, ["--input-type=module", "-e", rvProbe], { cwd: process.cwd(), encoding: "utf-8", env: { ...process.env, DB_PATH: join(rvDir, "r.db") } });
+  let rv = null;
+  try { rv = JSON.parse(((rp.stdout || "").split("\n").find(l => l.startsWith("RESULT ")) || "").slice(7)); } catch {}
+  expect(rv !== null, "reviewer-inbox probe ran", rp.stdout + rp.stderr);
+  if (rv) {
+    expect(rv[0] === true, "reviewer-inbox: dispatch_task-shaped envelope (scope, acceptance_criteria, constraints, background, checks, result_template, refs, plan_required) validates", JSON.stringify(rv));
+    expect(rv[1] === false, "reviewer-inbox: unknown top-level key still rejected", JSON.stringify(rv));
+    expect(rv[2] === false, "reviewer-inbox: unknown body key still rejected", JSON.stringify(rv));
+    expect(rv[3] === false, "reviewer-inbox: body.checklist stays required", JSON.stringify(rv));
+    expect(rv[4] === false, "reviewer-inbox: scope outside small|medium|large rejected", JSON.stringify(rv));
+    expect(rv[5] === true, "reviewer-inbox: the old base/head/checklist-only task still validates", JSON.stringify(rv));
+  }
+  rmSync(rvDir, { recursive: true, force: true });
 
   console.log("\n[cleanup] purge test channel + clear its schema");
   await client.callTool({ name: "purge_channel", arguments: { channel: TEST_CHANNEL } });

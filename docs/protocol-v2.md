@@ -835,7 +835,7 @@ outcome even though 12 of 14 tasks specified checks.
 
 ## Server-side read cursors — 2026-10-01
 
-**Why.** One client build (2,714 `ca-` messages, 686 headless sessions) showed that 72% of the
+**Why.** The digicashier build (2,714 `ca-` messages, 686 headless sessions) showed that 72% of the
 bytes the broker delivered through `turn_start` / `read_messages` / `wait_for_messages` were messages
 the same worker had already received in an earlier session. Every fresh `claude -p "go"` session
 followed the role file ("`since_id=0` on a fresh session"), re-read its whole inbox and control
@@ -892,7 +892,7 @@ channel's max is harmless.
 `PRUNE_EXEMPT` channels (`*-backlog`, `*-notes`, `*-sprint-retrospective`) are the team's memory.
 Until now the protection was a convention — "purge requires `AskUserQuestion`" — that a headless
 `claude -p` session cannot honour, `force=true` bypassed the exemption, and `delete_message` had
-no guard at all (that run deleted 504 messages from `ca-notes`, mostly post-warn-repost
+no guard at all (the digicashier run deleted 504 messages from `ca-notes`, mostly post-warn-repost
 cycles). The broker now enforces:
 
 | Call | On a PRUNE_EXEMPT channel |

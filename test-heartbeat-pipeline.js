@@ -20,10 +20,10 @@ import { readFileSync, readdirSync } from "fs";
 import { spawnSync } from "child_process";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 
 const ROOT       = dirname(fileURLToPath(import.meta.url));
-const BROKER_URL = process.env.BROKER_URL || "http://localhost:8080/mcp";
+const BROKER_URL = scratchBrokerUrl();
 const SECRET     = process.env.SHARED_SECRET || "";
 const RUN_TAG    = Date.now().toString(36);
 const CH         = `hb-pipeline-${RUN_TAG}`;

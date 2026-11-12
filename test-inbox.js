@@ -12,27 +12,11 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-import { readFileSync } from "fs";
-import { resolve, dirname } from "path";
-import { fileURLToPath } from "url";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-// Load .env from broker directory so SECRET is available without manual export
-function loadDotEnv(file) {
-  try {
-    return Object.fromEntries(
-      readFileSync(file, "utf8").split("\n")
-        .filter(l => l.includes("=") && !l.startsWith("#"))
-        .map(l => { const i = l.indexOf("="); return [l.slice(0, i).trim(), l.slice(i + 1).trim()]; })
-    );
-  } catch { return {}; }
-}
-const env = loadDotEnv(resolve(__dirname, ".env"));
-
-const BROKER_BASE = (process.env.BROKER_URL  || env.BROKER_URL  || "http://localhost:8080").replace(/\/mcp\/?$/, "");
+const BROKER_BASE = scratchBrokerUrl().replace(/\/mcp\/?$/, "");
 const MCP_URL     = `${BROKER_BASE}/mcp`;
-const SECRET      = process.env.SHARED_SECRET || env.SHARED_SECRET || "";
+const SECRET      = process.env.SHARED_SECRET || "";
 const AUTH_HDR = SECRET ? { Authorization: `Bearer ${SECRET}` } : {};
 
 let passed = 0, failed = 0;

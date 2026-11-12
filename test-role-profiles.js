@@ -13,10 +13,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROFILES } from "./lib/profiles.js";
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
-const BROKER_URL = process.env.BROKER_URL || "http://localhost:8080/mcp";
+const BROKER_URL = scratchBrokerUrl();
 const SECRET     = process.env.SHARED_SECRET || "";
 const RUN_TAG    = Date.now().toString(36);
 const NS         = `rp${RUN_TAG}`;
@@ -72,7 +72,7 @@ const V2_TOOLS = ["send_message", "send_message_batch", "read_messages", "wait_f
   "start_worker", "stop_worker", "upsert_heartbeat", "get_latest_heartbeats", "turn_start", "worker_cursor", "sprint_summary", "sprint_file_conflicts",
   "open_questions", "get_task_ledger", "register_worker", "deregister_worker"];
 
-const V3_TOOLS = ["get_message", "dispatch_task", "post_result", "ask", "post_note", "register_namespace", "get_namespace", "adopt_namespace"];
+const V3_TOOLS = ["get_message", "dispatch_task", "post_result", "ask", "post_note", "register_namespace", "get_namespace", "adopt_namespace", "delete_namespace"];
 // JSON.stringify(tools) of a 5065c86 broker's tools/list (34 tools); the no-role list must never drift from it.
 const V2_LIST_BYTES = 28833;
 const V2_LIST_SHA256 = "7b6a1d77a554b25cc451f426446ccde8bfc03615c5cb32d7f80a2b25133dad36";
@@ -105,7 +105,7 @@ async function testToolSets(lists) {
   expect([lists.worker, lists.reviewer, lists.orchestrator].every(l => names(l).includes("get_task_ledger")), "every role has the task ledger view (measured in worker use)");
   expect(!names(lists.reviewer).includes("start_worker") && !names(lists.reviewer).includes("stop_worker"), "reviewer cannot start or stop workers");
 
-  expect(lists.admin.length === 44, `role=admin sees every tool (44: 34 v2 + 10 v3, ${lists.admin.length})`, lists.admin.length);
+  expect(lists.admin.length === 45, `role=admin sees every tool (45: 34 v2 + 11 v3, ${lists.admin.length})`, lists.admin.length);
   for (const t of [...V2_TOOLS, ...V3_TOOLS]) {
     if (!names(lists.admin).includes(t)) { expect(false, `role=admin list contains ${t}`, names(lists.admin)); }
   }
@@ -244,8 +244,30 @@ async function testIdentity(admin) {
 
     let r = await call(wk, "post_note", { kind: "finding", subject: "identity", summary: "ns and sender come from the URL", scope: ["x"] });
     expect(!r.isError && r.text.includes(`'${NS}-notes' as 'wk'`), "post_note with no ns and no sender uses the connection identity", r.text);
-    r = await call(wk, "post_note", { sender: "rev", kind: "finding", subject: "override", summary: "an explicit sender wins over the URL", scope: ["x"] });
-    expect(!r.isError && r.text.includes(`'${NS}-notes' as 'rev'`), "an explicit sender argument overrides as=", r.text);
+    r = await call(wk, "post_note", { sender: "wk", kind: "finding", subject: "same", summary: "an explicit sender equal to as= is accepted", scope: ["x"] });
+    expect(!r.isError && r.text.includes(`'${NS}-notes' as 'wk'`), "an explicit sender equal to as= is accepted", r.text);
+    // Sender binding (6a86ddf): with as= in the URL no other sender is accepted, on any typed tool.
+    const BOUND = (as, claimed, field = "sender") => new RegExp(`this connection is '${as}' \\(\\?as=\\); ${field} '${claimed}' does not match`);
+    r = await call(wk, "post_note", { sender: "rev", kind: "finding", subject: "override", summary: "a foreign sender is refused", scope: ["x"] });
+    expect(r.isError && BOUND("wk", "rev").test(r.text), "post_note: sender other than as= is refused, text names the expected sender", r.text);
+    r = await call(wk, "post_result", { sender: "rev", task_id: `${NS}-bind`, summary: "PASS — forged" });
+    expect(r.isError && BOUND("wk", "rev").test(r.text), "post_result: sender other than as= is refused", r.text);
+    r = await call(wk, "ask", { sender: "boss", task_id: `${NS}-bind`, question: "forged?" });
+    expect(r.isError && BOUND("wk", "boss").test(r.text), "ask: sender other than as= is refused", r.text);
+    r = await call(boss, "dispatch_task", { from: "wk", to: "wk", task_id: `${NS}-bind`, subject: "forged dispatch", body: "b" });
+    expect(r.isError && BOUND("boss", "wk").test(r.text), "dispatch_task: from other than as= is refused", r.text);
+    r = await call(boss, "dispatch_task", { from: "boss", to: "wk", task_id: `${NS}-bind2`, subject: "own dispatch", body: "b" });
+    expect(!r.isError && r.text.includes(`as 'boss'`), "dispatch_task: from equal to as= lands", r.text);
+    const seen = await call(bare, "read_messages", { channel: `${NS}-notes` });
+    expect(!/forged/.test(seen.text) && !/subject":"override/.test(seen.text), "none of the refused typed writes landed", seen.text.slice(0, 300));
+    const { client: noAs } = await connect("noas", `?role=worker&ns=${NS}`);
+    r = await call(noAs, "post_note", { sender: "rev", kind: "finding", subject: "noas", summary: "no as=: the claimed sender stands", scope: ["x"] });
+    expect(!r.isError && r.text.includes(`'${NS}-notes' as 'rev'`), "role without as=: an explicit sender still lands (no binding)", r.text);
+    await noAs.close();
+    const { client: orchNoAs } = await connect("orch-noas", `?role=orchestrator&ns=${NS}`);
+    r = await call(orchNoAs, "dispatch_task", { to: "wk", task_id: `${NS}-bind3`, subject: "no as dispatch", body: "b" });
+    expect(!r.isError && r.text.includes(`as 'boss'`), "role=orchestrator without as=: dispatch_task from defaults to the manifest orchestrator", r.text);
+    await orchNoAs.close();
     r = await call(bare, "post_note", { kind: "finding", subject: "x", summary: "no sender, no identity" , scope: ["x"] }).catch(e => ({ isError: true, text: String(e.message) }));
     expect(r.isError && /sender/.test(r.text), "without as= a missing sender is an input error", r.text);
 
@@ -266,7 +288,7 @@ async function testIdentity(admin) {
 
     const { client: adm } = await connect("adm", `?role=admin&ns=${NS}&as=wk`);
     const atools = new Map((await adm.listTools()).tools.map(t => [t.name, t]));
-    expect(atools.size === 44 && !(atools.get("post_note").inputSchema.required || []).includes("sender"), "role=admin with as=: full tool list and identity defaults", atools.size);
+    expect(atools.size === 45 && !(atools.get("post_note").inputSchema.required || []).includes("sender"), "role=admin with as=: full tool list and identity defaults", atools.size);
     await adm.close();
   } finally {
     await wk.close(); await boss.close(); await bare.close();

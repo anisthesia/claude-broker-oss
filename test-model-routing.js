@@ -4,7 +4,9 @@
 //
 //   1. --print-channels: model_route for pinned / reviewer / scope maps, model_warning
 //   2. start_worker spawn env: WATCHDOG_MODEL_PINNED, WATCHDOG_REVIEWER, WATCHDOG_ENTRY_MODEL_BY_SCOPE,
-//      WATCHDOG_MODEL_WARNING always set per entry (no inherited value leaks); broker startup warning
+//      WATCHDOG_MODEL_WARNING always set per entry (no inherited value leaks); broker startup warning;
+//      list_workers appends the same-model warnings after its rows, and only when there are any; judge and retro
+//      entries never count as writers
 //   3. real --once sessions: the next open task's scope picks the model (entry map > env map > built-in),
 //      no task -> no-task model, unscoped task -> default, pinned and reviewer win; heartbeats carry
 //      model + context.model_reason
@@ -12,6 +14,7 @@
 import { spawn, spawnSync } from "child_process";
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync, rmSync, mkdirSync } from "fs";
 import { startScratchBroker } from "./test-lib-broker.js";
+import "./test-lib/hermetic.js";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
@@ -55,6 +58,11 @@ const config = [
   { name: "w-same", ns: "mrx", args: ["w-same"], model: "claude-opus-5-5" },
   { name: "mrx-reviewer", ns: "mrx", args: ["mrx-reviewer"] },
   { name: "mrx-orch", ns: "mrx", args: ["orchestrators/x"], model: "claude-opus-5-5" },
+  { name: "mrx-judge", ns: "mrx", args: ["mrx-judge"], model: "claude-opus-5-5" },
+  { name: "mrx-retro", ns: "mrx", args: ["mrx-retro"], model: "claude-opus-5-5" },
+  { name: "mrz-reviewer", ns: "mrz", args: ["mrz-reviewer"] },
+  { name: "jz", ns: "mrz", args: ["workers/judge"], model: "claude-opus-5-5" },
+  { name: "rz", ns: "mrz", args: ["workers/mrz-retro"], model: "claude-opus-5-5" },
   { name: "rv", ns: "mry", role: "reviewer", args: ["rv"], model: "claude-sonnet-5-5" },
   { name: "w-y", ns: "mry", args: ["w-y"], model: "claude-haiku-4-5-20251001" },
 ];
@@ -64,7 +72,7 @@ writeFileSync(configPath, JSON.stringify(config, null, 2));
 let broker, BASE, brokerLog = "";
 async function startBroker() {
   const h = await startScratchBroker({ root: ROOT, onData: d => { brokerLog += d; },
-    env: (port) => cleanEnv({ PORT: String(port), DB_PATH: join(dir, "broker.db"), SHARED_SECRET: SECRET, ADMIN_SECRET: `${SECRET}-a`,
+    env: (port) => cleanEnv({ DOTENV_CONFIG_PATH: "/dev/null", PORT: String(port), DB_PATH: join(dir, "broker.db"), SHARED_SECRET: SECRET, ADMIN_SECRET: `${SECRET}-a`,
       WATCHDOG_BIN: stubBin, WORKERS_CONFIG: configPath, WORKERS_LOG_DIR: join(dir, "logs"), WORKERS_TMUX_SESSION: "", PRUNE_EXEMPT: "",
       MR_DUMPS: dumps, WATCHDOG_ENTRY_MODEL_BY_SCOPE: "small=leaked", WATCHDOG_REVIEWER: "1" }) });
   broker = h.proc;
@@ -167,6 +175,22 @@ async function main() {
   r = await start("rv");
   e = await readDump("rv");
   expect(e.WATCHDOG_REVIEWER === "1" && e.CLAUDE_MODEL === "claude-sonnet-5-5", "role: reviewer → WATCHDOG_REVIEWER=1; its pinned model kept", JSON.stringify(e));
+
+  // list_workers: the same-model warnings follow the rows; with none, the rows are all there is.
+  let lw = await mcp("list_workers", {});
+  let rows = lw.split("\n");
+  const warnLines = rows.filter(l => l.startsWith("WARN model routing: "));
+  expect(warnLines.length === 1 && /namespace mrx: reviewer mrx-reviewer and writer\(s\) w-same resolve to the same model claude-opus-5-5$/.test(warnLines[0])
+    && rows.slice(0, config.length).every((l, i) => l.startsWith(`${config[i].name}\t`)) && rows.length === config.length + 1,
+    "list_workers: one row per worker, then 'WARN model routing: ...' for the mrx clash", lw);
+  expect(!warnLines.some(l => /mrz|judge|retro|\bjz\b|\brz\b/.test(l)),
+    "judges and retros are not writers (by -judge/-retro name or workers/judge, workers/<x>-retro args): mrz has a reviewer + judge + retro on one model and no warning", lw);
+  writeFileSync(configPath, JSON.stringify(config.filter(d => d.name !== "w-same"), null, 2));
+  lw = await mcp("list_workers", {});
+  rows = lw.split("\n");
+  expect(rows.length === config.length - 1 && !/WARN/.test(lw) && rows.every(l => /^[^\t]+\t(stopped|running)/.test(l)),
+    "list_workers without a clash: only the tab-separated rows, no WARN line", lw);
+  writeFileSync(configPath, JSON.stringify(config, null, 2));
 
   // ── 3. real sessions ─────────────────────────────────────────────────────────
   console.log("\n[3] --once sessions: model chosen from the next open task");

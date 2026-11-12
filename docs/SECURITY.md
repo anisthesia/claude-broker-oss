@@ -35,7 +35,19 @@ Consequences:
 
 No built-in TLS. The token and the dashboard `?token=` query parameter travel in cleartext over
 HTTP. **Always terminate TLS in front of the broker** for any non-loopback deployment
-(see [DEPLOYMENT.md](DEPLOYMENT.md#3-tls)) and bind the broker to `127.0.0.1`.
+(see [DEPLOYMENT.md](DEPLOYMENT.md#3-tls)) and keep the broker bound to loopback.
+
+The bind address is the `HOST` environment variable:
+
+| `HOST` | Listens on |
+|---|---|
+| unset (default) | `127.0.0.1` and `::1`, loopback only. `localhost` works over IPv4 and IPv6; if `::1` cannot be bound (no IPv6) the broker logs a warning and keeps `127.0.0.1` |
+| `0.0.0.0` | every IPv4 interface (no `::1`: an IPv6-first `localhost` client then needs `127.0.0.1`) |
+| `::` | every interface, IPv4 and IPv6: what the broker did before `HOST` existed |
+| any other address | exactly that address |
+
+The startup log line prints the bound addresses (`listening on 127.0.0.1:8080, [::1]:8080`). A reverse
+proxy or tunnel on the same host (for example ngrok with `addr: 8080`) reaches a loopback bind as is.
 
 ### Dashboard token in the URL
 
@@ -72,7 +84,7 @@ ones that run your `WATCHDOG_BIN`. Keep the token trusted and the watchdog scrip
 
 - [ ] `SHARED_SECRET` set to a 32-byte random value (`openssl rand -hex 32`); never committed.
 - [ ] `BROKER_ALLOW_NO_AUTH` **unset** in production.
-- [ ] TLS terminated in front; broker bound to loopback.
+- [ ] TLS terminated in front; broker bound to loopback (`HOST` unset, or a loopback address).
 - [ ] Dashboard access restricted at the proxy, not just by the URL token.
 - [ ] Separate broker instances across trust boundaries.
 - [ ] `WATCHDOG_BIN` points at a script you control; token shared only with trusted operators.

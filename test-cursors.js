@@ -10,14 +10,14 @@
  *   a `type: status` with body.handoff_notes rewinds the sender's inbox cursor to before the task
  *   worker_cursor lists / sets; PUT /cursors rewinds (channel-wide or per worker); GET /cursors lists
  *
- * Runs against BROKER_URL (default http://localhost:8080/mcp) with SHARED_SECRET.
+ * Runs against BROKER_URL (set by run-tests.js; no default) with SHARED_SECRET.
  * Uses throwaway channels prefixed "tcur-<run>-" and purges them at the end.
  */
-import "dotenv/config";
+import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-const BROKER_URL = process.env.BROKER_URL || "http://localhost:8080/mcp";
+const BROKER_URL = scratchBrokerUrl();
 const HTTP       = BROKER_URL.replace(/\/mcp$/, "");
 const SECRET     = process.env.SHARED_SECRET || "";
 const RUN        = Date.now().toString(36);
@@ -190,6 +190,38 @@ console.log("\n5. GET/PUT /cursors");
   assert(p2.rewound === 0, "PUT /cursors never moves a cursor forward without force", JSON.stringify(p2));
   const p3 = await fetch(`${HTTP}/cursors`, { method: "PUT", headers: { ...hdr, "Content-Type": "application/json" }, body: JSON.stringify({ channel: inbox }) });
   assert(p3.status === 400, "PUT /cursors without last_id → 400");
+  // PUT /cursors clamp + force rules (core d285282): last_id is clamped to the channel's highest id; force:true
+  // only CREATES a missing worker cursor (clamped); on an existing cursor it is the same lower-only rewind.
+  const put = async (body) => { const r = await fetch(`${HTTP}/cursors`, { method: "PUT", headers: { ...hdr, "Content-Type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, json: await r.json().catch(() => null) }; };
+  const cur = async (w) => (await (await fetch(`${HTTP}/cursors?worker=${w}`, { headers: hdr })).json()).cursors.find(c => c.channel === inbox)?.last_id;
+  const max = json((await call("has_messages", { channel: inbox, since_id: 0 })).text).max_id;
+  const c1 = await put({ channel: inbox, last_id: 999999999, worker: "w5", force: true });
+  assert(c1.status === 200 && c1.json.last_id === max && c1.json.clamped === true && c1.json.requested_last_id === 999999999 && c1.json.rewound === 1,
+    "force seeding a missing cursor above the channel max is clamped to the max id (reply: clamped, requested_last_id)", JSON.stringify(c1));
+  assert(await cur("w5") === max, "...and the stored cursor is the max id, not the requested value", await cur("w5"));
+  const c2 = await put({ channel: inbox, last_id: 1, worker: "w6", force: true });
+  assert(c2.status === 200 && c2.json.rewound === 1 && c2.json.clamped === undefined && await cur("w6") === 1, "force with no existing cursor creates it at the requested value when it is within range", JSON.stringify(c2));
+  const c3 = await put({ channel: inbox, last_id: max, worker: "w6", force: true });
+  assert(c3.json.rewound === 0 && await cur("w6") === 1, "force:true does NOT move an existing cursor forward (stays 1)", JSON.stringify(c3));
+  const c4 = await put({ channel: inbox, last_id: 999999999, worker: "w6", force: true });
+  assert(c4.json.rewound === 0 && c4.json.clamped === true && await cur("w6") === 1, "force:true cannot move another consumer's cursor to an arbitrary value (clamped, still no forward move)", JSON.stringify(c4));
+  const c5 = await put({ channel: inbox, last_id: 0, worker: "w5", force: true });
+  assert(c5.json.rewound === 1 && await cur("w5") === 0, "force:true on an existing cursor still rewinds it (lower-only)", JSON.stringify(c5));
+  const c6 = await put({ channel: inbox, last_id: max, worker: "w5" });
+  assert(c6.json.rewound === 0 && await cur("w5") === 0, "without force a missing-or-existing cursor never moves forward", JSON.stringify(c6));
+  await put({ channel: inbox, last_id: max, worker: "w7", force: true });
+  const c7 = await put({ channel: inbox, last_id: 1, worker: "w7" });
+  assert(c7.json.rewound === 1 && await cur("w7") === 1, "watchdog-style rewind: lowering a worker's own cursor without force still works", JSON.stringify(c7));
+  const c8 = await put({ channel: inbox, last_id: 999999999 });
+  assert(c8.json.clamped === true && c8.json.last_id === max && c8.json.rewound === 0, "channel-wide PUT above the max is clamped and moves nothing", JSON.stringify(c8));
+  const c9 = await put({ channel: `${P}empty-never-posted`, last_id: 50, worker: "w5", force: true });
+  assert(c9.json.last_id === 0 && c9.json.clamped === true, "an empty channel clamps every value to 0", JSON.stringify(c9));
+  for (const bad of ["abc", -1, 1.5, null, {}]) {
+    const b = await put({ channel: inbox, last_id: bad });
+    assert(b.status === 400, `last_id ${JSON.stringify(bad)} -> 400`, JSON.stringify(b));
+  }
+  assert((await put({ channel: inbox, last_id: "3", worker: "w7" })).status === 200, "a numeric-string last_id is accepted");
+  assert((await put({ channel: inbox, last_id: 1, worker: "" })).status === 400, "an empty worker string -> 400");
   const noauth = await fetch(`${HTTP}/cursors?worker=w2`);
   assert(SECRET ? noauth.status === 401 : true, "GET /cursors requires auth");
   const m = await (await fetch(`${HTTP}/metrics`, { headers: hdr })).json();

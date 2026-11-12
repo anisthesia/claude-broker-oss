@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import {
   maskSecrets, migrateUrl, planMcpFile, planGuide, planProject, toolsOutsideProfile, allTools,
-  rolloutOrder, readBrokerDb, applyPlan, renderProject, backupPath, isInside, DEFAULT_BACKUP_DIR,
+  rolloutOrder, readBrokerDb, defaultDbPath, splitActive, applyPlan, renderProject, backupPath, isInside, DEFAULT_BACKUP_DIR,
 } from "./migrate-mcp-v3.mjs";
 import { START, END } from "./sync-agent-guide.js";
 
@@ -55,7 +55,7 @@ const P = (n) => join(T, n);
 write(join(P("ab"), ".mcp.json"), mcp("http://localhost:8080/mcp?trace=1", `Bearer ${SECRET}`, { other: { type: "stdio", command: "x" } }));
 write(join(P("ab"), "CLAUDE.md"), "# ab project\n\nUse `send_message`.\n");
 write(join(P("ab"), "backend", ".mcp.json"), mcp("http://localhost:8080/mcp"));
-write(join(P("ab"), "backend", "CLAUDE.md"), "# backend worker\nCall `dispatch_task` and `turn_start`.\n");
+write(join(P("ab"), "backend", "CLAUDE.md"), "# backend worker\nCall `dispatch_task(to, task_id)` and `turn_start()`.\n");
 write(join(P("ab"), "reviewer", "CLAUDE.md"), "# reviewer\nCall `read_last`.\n");
 // cd: already v3
 write(join(P("cd"), ".mcp.json"), mcp("http://localhost:8080/mcp?role=orchestrator&ns=cd"));
@@ -82,7 +82,9 @@ write(join(T, "workers.json"), JSON.stringify(workers));
 const GUIDE = "## claude-broker v3\n\nUse typed tools. (Not for you: `register_namespace`.)\n";
 write(join(T, "guide.md"), GUIDE);
 const BACKUPS = join(T, "backups");
-const common = ["--workers", join(T, "workers.json"), "--claude-json", join(T, "claude.json"), "--guide", join(T, "guide.md"), "--backup-dir", BACKUPS];
+const common = ["--workers", join(T, "workers.json"), "--claude-json", join(T, "claude.json"), "--guide", join(T, "guide.md"), "--backup-dir", BACKUPS,
+  // No .env / broker.db there: the CLI runs below read no DB unless they pass --db.
+  "--repo", join(T, "no-repo")];
 
 try {
   // ── 1. secrets ─────────────────────────────────────────────────────────────
@@ -158,8 +160,28 @@ try {
   assert(tools.includes("send_message") && tools.includes("post_result") && tools.length >= 40, `all broker tools found in lib/tools (${tools.length})`);
   const withBlock = `x\n${START}\nnot available: \`register_namespace\`\n${END}\n`;
   assert(toolsOutsideProfile(withBlock, "orchestrator", tools).length === 0, "text inside the v3 guide block is not scanned");
-  assert(toolsOutsideProfile("call purge_channel", "worker", tools).includes("purge_channel"), "purge_channel is outside the worker profile");
-  assert(toolsOutsideProfile("call purge_channel", "admin", tools).length === 0, "admin sees every tool");
+  assert(toolsOutsideProfile("call purge_channel(channel=x)", "worker", tools).includes("purge_channel"), "purge_channel is outside the worker profile");
+  assert(toolsOutsideProfile("call purge_channel(channel=x)", "admin", tools).length === 0, "admin sees every tool");
+  // Only call forms count: name(, not after a prohibition on the line, not inside a backticked inventory.
+  const hits = (text, role = "worker") => toolsOutsideProfile(text, role, tools);
+  assert(hits("Never purge_channel or purge_channels_by_prefix — ask the human.", "orchestrator").length === 0, "a prohibition (mg-orch / rt-orch purge line) is not a hit");
+  assert(hits("Do not call `purge_channel` or purge_channel(x) yourself.").length === 0, "Do not … `name` / name( is not a hit");
+  assert(hits("post type: plan with body: {approach, steps, files: {read, write}, risks, open_questions}").length === 0, "a plan body field (open_questions) is not a hit");
+  assert(hits("The orchestrator polls get_latest_per_sender on dv-status to see your progress.").length === 0, "prose describing another role's tool is not a hit");
+  assert(hits("End every turn with a heartbeat. The orchestrator polls this channel via\n`get_latest_per_sender(\"dv-telemetry\")` to keep a worker-state map.").length === 0, "dv worker: the orchestrator's call form, described across a line break, is not a hit");
+  assert(hits("Include them in `affected_files`. The `sprint_file_conflicts`\n   broker tool uses affected_files to detect overlap.").length === 0, "\"the `x` broker tool …\" is a description, not a hit");
+  assert(hits("Ask the orchestrator for a plan.\nThen call get_latest_per_sender(\"x\").").join() === "get_latest_per_sender", "an orchestrator in an earlier sentence does not hide a call");
+  assert(hits("As orchestrator, run `register_namespace(m)`.", "orchestrator").join() === "register_namespace" && hits("Call `sprint_summary()` when the orchestrator closes.", "worker").join() === "sprint_summary", "the orchestrator rule applies only before the name, and only to other roles' files");
+  assert(hits("Workers have no `purge_channel`; the orchestrator profile lacks `register_namespace`.").length === 0, "no / lacks before a backticked name: not a hit");
+  assert(hits("At sprint close read `sprint_summary` for the totals.").length === 0, "a backticked bare name is a mention, not a hit");
+  assert(hits("At sprint close run sprint_summary(prefix='mg-') for the totals.").join() === "sprint_summary", "mg-rules: a real call is 1 hit");
+  assert(hits("Tools: `send_message`, `purge_channel(channel)`, `sprint_summary()`, `read_messages`.").length === 0, "a backticked comma-separated inventory is not a hit, even with call forms");
+  assert(hits("No purge_channel(x) for workers.").length === 0 && hits("never run sprint_summary() yourself").length === 0, "a line starting with a prohibition (no / never) is not a hit");
+  const rootMd = readFileSync(join(HERE, "CLAUDE.md"), "utf8");
+  for (const role of ["orchestrator", "worker", "reviewer"])
+    assert(hits(rootMd, role).length === 0, `the cb root CLAUDE.md (v2/v3 tool inventories) yields 0 hits as ${role}`, hits(rootMd, role).join());
+  assert(hits("Then sprint_summary (prefix='mg-') to check.").join() === "sprint_summary", "name followed by ( is a hit");
+  assert(hits("Never retry.\nThen call `purge_channel(x)`.").join() === "purge_channel", "a prohibition on another line does not hide a call");
 
   // ── 5. CLI dry run ─────────────────────────────────────────────────────────
   console.log("\n5. CLI dry run");
@@ -168,7 +190,8 @@ try {
   assert(dry.status === 0, "--all exits 0", dry.stderr);
   assert(!dry.stdout.includes(SECRET) && !dry.stderr.includes(SECRET), "secret never printed (stdout + stderr)");
   assert(/=== Rollout order/.test(dry.stdout) && /=== ab /.test(dry.stdout) && /=== ij /.test(dry.stdout), "report covers every namespace and prints a rollout order");
-  assert(/needs adopt_namespace/.test(dry.stdout), "rollout lists namespaces whose headless sessions still need adoption");
+  assert(/adoption unknown \(no --db\)/.test(dry.stdout) && !/NOT adopted|needs adopt_namespace/.test(dry.stdout), "no broker db: adoption is reported unknown, never NOT adopted");
+  assert(/-- headless: adoption unknown \(no --db\)/.test(dry.stdout) && /=== Adoption unknown \(no --db\)/.test(dry.stdout), "per-namespace line and closing list both say unknown");
   assert(JSON.stringify(snapshot(T)) === JSON.stringify(snap), "dry run wrote nothing");
   const one = cli(["--project", P("ab"), ...common]);
   assert(one.status === 0 && /dry run/.test(one.stdout) && /role=worker&ns=ab&as=backend/.test(one.stdout), "--project derives ns from the workers config", one.stderr);
@@ -241,6 +264,50 @@ try {
   assert(createHash("sha1").update(readFileSync(dbPath)).digest("hex") === dbBefore, "broker DB opened read-only (unchanged)");
   const withDb = cli(["--all", "--db", dbPath, ...common]);
   assert(withDb.status === 0 && / ab .*headless adopted/.test(withDb.stdout) && /still connect without role=.*cd/.test(withDb.stdout), "--db feeds adoption into the rollout table", withDb.stderr);
+
+  // ── 9. default broker DB (no --db) ─────────────────────────────────────────
+  console.log("\n9. Default broker DB from the repo .env");
+  const R = join(T, "repo");
+  mkdirSync(join(R, "data"), { recursive: true });
+  assert(defaultDbPath(R).path === null, "no .env and no broker.db → no default DB");
+  writeFileSync(join(R, "broker.db"), readFileSync(dbPath));
+  assert(defaultDbPath(R).path === join(R, "broker.db"), "no .env → <repo>/broker.db when present");
+  writeFileSync(join(R, ".env"), "PORT=1\n# DB_PATH=/nope\nDB_PATH=./data/b.db   # comment\n");
+  writeFileSync(join(R, "data", "b.db"), readFileSync(dbPath));
+  const d1 = defaultDbPath(R);
+  assert(d1.path === join(R, "data", "b.db") && /DB_PATH in .*\.env/.test(d1.source), "DB_PATH from <repo>/.env, relative to the repo (not the cwd), comments ignored", JSON.stringify(d1));
+  writeFileSync(join(R, ".env"), 'export DB_PATH="/abs/x y.db"\n');
+  assert(defaultDbPath(R).path === "/abs/x y.db", "quoted absolute DB_PATH kept as is");
+  writeFileSync(join(R, ".env"), "DB_PATH=data/b.db\n");
+  const def = cli(["--all", "--repo", R, ...common]);
+  assert(def.status === 0 && new RegExp(`broker db: ${join(R, "data", "b.db").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(default: DB_PATH in`).test(def.stdout), "without --db the header names the default DB and where it came from", def.stdout.split("\n").slice(0, 3).join("\n") + def.stderr);
+  assert(/ ab .*headless adopted/.test(def.stdout) && !/=== Namespaces whose .*: .*\bab\b/.test(def.stdout), "a run without --db still reads adoption (ab adopted)", def.stderr);
+  const nodb = cli(["--all", "--repo", R, "--no-db", ...common]);
+  assert(nodb.status === 0 && /broker db: none \(--no-db\)/.test(nodb.stdout) && /adoption unknown \(no --db\)/.test(nodb.stdout), "--no-db reads no DB");
+  const none = cli(["--all", ...common]);
+  assert(none.status === 0 && /broker db: none \(no --db/.test(none.stdout), "no --db and nothing at the repo: header says none");
+
+  // ── 10. --active-days ──────────────────────────────────────────────────────
+  console.log("\n10. --active-days");
+  const now = Date.now();
+  const act2 = { ab: { last_activity: now - 86400000 }, cd: { last_activity: now - 10 * 86400000 }, ef: { last_activity: null } };
+  const sp = splitActive(["ab", "cd", "ef"], act2, 7, now);
+  assert(sp.active.join() === "ab" && sp.idle.join() === "cd,ef", "splitActive: last 7 days vs the rest (no activity = idle)", JSON.stringify(sp));
+  const db2Path = join(T, "recent.db");
+  const db2 = new Database(db2Path);
+  db2.exec(`CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, sender TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);`);
+  const ins2 = db2.prepare("INSERT INTO messages (channel, sender, content, created_at) VALUES (?, 'x', '{}', ?)");
+  ins2.run("ab-status", now - 3600000); ins2.run("cd-status", now - 30 * 86400000); ins2.run("kl-status", now - 2 * 86400000);
+  db2.close();
+  const ad = cli(["--all", ...common, "--db", db2Path, "--active-days", "7"]);
+  assert(ad.status === 0 && /=== ab /.test(ad.stdout) && /=== kl /.test(ad.stdout) && !/=== cd /.test(ad.stdout) && !/=== gh /.test(ad.stdout), "--active-days 7 reports only namespaces with a recent message", ad.stderr);
+  const skipLine = ad.stdout.split("\n").filter((l) => /--active-days 7: skipped/.test(l));
+  assert(skipLine.length === 1 && /skipped 4 namespace\(s\).*: cd, ef, gh, ij$/.test(skipLine[0]), "the skipped namespaces are named on one line", skipLine.join("|"));
+  const order2 = ad.stdout.slice(ad.stdout.indexOf("=== Rollout order"));
+  assert(/ ab /.test(order2) && !/ cd /.test(order2), "rollout order covers only the active namespaces");
+  assert(cli(["--project", P("ab"), ...common, "--db", db2Path, "--active-days", "7"]).status === 2, "--active-days without --all is refused");
+  assert(cli(["--all", ...common, "--active-days", "7"]).status === 2, "--active-days with no broker db is refused");
+  assert(cli(["--all", ...common, "--db", db2Path, "--active-days", "x"]).status === 2, "--active-days needs a number");
 } finally {
   rmSync(T, { recursive: true, force: true });
 }

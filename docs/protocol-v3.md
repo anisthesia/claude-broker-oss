@@ -13,6 +13,7 @@ the watchdog's `role=` URL and per-session cursor keys switch on per namespace w
 | [Role profiles](#role-profiles) | `/mcp?role=&ns=&as=` shows a session only its tools: worker 14.3 KB instead of 37.7 KB (adopt per namespace) | `test-role-profiles.js` |
 | [Context economy](#context-economy) | Write cap, `get_message`, summary projection, server-side cursors | `test-context-economy.js` |
 | [Watchdog v3](#watchdog-v3) | Measured context, rotation that fires, follow-up launches, API-down backoff | `test-watchdog-v3.js` |
+| [Orchestrator rotation](#orchestrator-rotation) | Interactive orchestrators get the same 150k handoff as workers, and a fresh session gets the handoff injected | `test-orchestrator-rotation.js` |
 | [Plan gate](#plan-gate) | `post_plan` / `decide_plan`: a medium or large task gets an approved plan before code | `test-plan-gate.js` |
 | [v2 → v3 migration](#v2--v3-migration) | What changes for a namespace, a session and a role file; what stays | all of the above |
 
@@ -35,7 +36,7 @@ and checked against the live corpus.
 | File | Type(s) | Required | Notes |
 |---|---|---|---|
 | `task` | task | type, task_id, from, to, subject | context, background, depends_on, files, checks, acceptance_criteria, constraints, scope, result_template typed; `body` not required (cb requires it) |
-| `result` | result | + `summary` | `summary` matches `^(PASS\|FAIL\|SKIP)\b`; `affected_files` required when `body.commits` is non-empty; `body.consent_basis` required when `body.production_touching` |
+| `result` | result | + `summary` | `summary` matches `^(PASS\|FAIL\|SKIP)\b`; `affected_files` required when `body.commits` is non-empty; `body.consent_basis` required when `body.production_touching`; `body.brain` is an optional, free-form pilot field `{recalled:int, used:bool, remembered:int}` that cb workers add while the shared-memory pilot runs |
 | `status` | status | envelope | `body.handoff_notes` (object, or free text from older sessions) triggers the cursor rewind |
 | `question` | question | envelope | |
 | `finding`, `decision` | finding, decision | type, from, subject, summary, scope | `scope` array (preferred) or string; lengths/enums are cb extensions |
@@ -56,6 +57,10 @@ A manifest (`schemas/manifests/<ns>.json`) declares:
 - `workers[{name, inbox, role}]`, role ∈ orchestrator | worker | reviewer.
 - `channels[{name, kind, types, strict?, closed?, extensions?}]`; `kind` ∈ worker-inbox,
   orchestrator-inbox, control, status, telemetry, backlog, notes (backlog and notes are prune-exempt).
+- `channel_groups[{names, kind, types, strict?, closed?, extensions?}]` (format v2) — one rule set for
+  several channels: each group expands to one `channels[]` entry per name, after `channels[]`. A name
+  that appears twice (in `channels[]`, or in two groups) is rejected as `declared twice`. dx's eleven
+  identical worker inboxes become one group.
 - `roles.<role>.{summary_prefixes, extensions}` — role-level rules, applied when `from` is a worker
   with that role (cb-notes #168904). `summary_prefixes` widens the base result prefix
   (`{"reviewer": {"summary_prefixes": ["APPROVE","ADVISE","BLOCK"]}}`): base `summary` is a
@@ -68,7 +73,37 @@ A manifest (`schemas/manifests/<ns>.json`) declares:
   looser (dv `retrospective`: no `from`/`to` needed) sets `envelope: false` and lists `required`
   and `properties` itself; that cannot be done per channel.
 - `extensions` — per-type narrowing: `required`, `properties` (schema fragments), `enums`, `patterns`,
-  `fields` (exact allow-list), `closed`, `allOf` (if/then rules).
+  `fields` (exact allow-list), `closed`, `allOf` (if/then rules), and, for local types, `envelope_required`.
+- `envelope_required` (format v2) — on a `local_types.<t>` entry, or on `extensions.<t>` at namespace or
+  channel level: the subset of `type, task_id, from, to, subject` the implied envelope requires
+  (default all five; `type` is always required). Channel beats namespace beats `local_types`, so a type
+  shared by a strict and a loose channel can be loosened for one. Rejected on base types, on a type
+  with `envelope: false` (which lists its own `required`), under `roles.<role>.extensions`, and for a
+  field outside those five.
+- **`from`/`to` tokens** (format v2) — in `enums.from` / `enums.to` (any extensions map, including
+  role and channel level): `"$workers"` expands to every `workers[].name`, `"$role:orchestrator"`,
+  `"$role:worker"` and `"$role:reviewer"` to the names with that role. Tokens mix with literals
+  (`["$role:worker", "*"]`) and the expanded list is de-duplicated. An unrecognised token
+  (`$role:janitor`) is rejected, naming the token and its path. The loader is the only validator of
+  tokens; the schema types the list items as plain strings so the two cannot drift. Any `$`-prefixed
+  string in `enums.from` / `enums.to` is a token, so a bare unknown `$name` is rejected too, even when
+  it is the only token in the manifest (core 5afbfeb).
+- `default_from_to: true` (format v2, opt-in) — every (channel, type) with no `from`/`to` constraint
+  gets `from` = workers[] names + `orchestrator` and `to` = the same + `*`. A field already constrained
+  by `enums`, `properties` or `patterns` at namespace, role, local-type or channel level is left
+  alone (the default is never ANDed in), as are `envelope: false` types and base types without
+  that field.
+- `extends: "<base ns>"` (format v2) — the base manifest is resolved from the registry at compile time.
+  Local scalars (`version`, `strict`, `closed`, `plan_gate`) win; `local_types`, `extensions` and `roles`
+  merge per key and the local entry replaces the base entry whole; `workers[]` and `channels[]` merge by
+  name, local replacing base. Base channel names and worker inboxes are re-prefixed
+  `<base>-x` → `<ns>-x`. Chains may be 8 deep (a 9th level is `deeper than 8`); a cycle, including a
+  manifest extending itself, and an unregistered base are rejected. `extends` can only add or replace,
+  never remove, so a base must be a subset of what the derived namespace needs. Re-registering a base
+  hot-reloads the manifests derived from it.
+
+A manifest with none of `extends`, `channel_groups`, `default_from_to` or a `$` token compiles
+exactly as before. Resolution happens before the v1 compiler: `resolveManifest` in `lib/namespaces.js`.
 
 **Compilation rule (for the loader):** the schema for a (channel, type) is
 `allOf[ base/<type>.json, extension fragment ]`; the channel schema is a `oneOf` over its types, each
@@ -172,6 +207,15 @@ schema), one is a **format limitation** (voice `note`) and one is policy (strict
    requires `to`. Limitation of the format (see gaps), not worth a bespoke type name.
 4. **Strictness is not compared**: old `strict:true` channels (dv 9, rp 13, ca/lz/sm/dx 2 each, cb 9)
    become warn-only.
+
+**Testing note: suites never touch the live broker.** Any suite that registers a namespace or writes
+channels imports `test-lib/hermetic.js` instead of `dotenv/config`. It exits unless the suite runs on
+a scratch broker: `BROKER_URL` or `PORT` on 8080, a `DB_PATH` equal to the repo `broker.db`, or no
+`BROKER_URL` at all (the old `|| http://localhost:8080/mcp` fallback) is refused, and `.env` is never
+read, so no live `SHARED_SECRET` reaches a test. `LIVE_BROKER_OK=1` overrides, on purpose. Run suites
+through `node run-tests.js`. The leaked `rp<tag>` namespaces on 2026-10-29 came from
+`test-role-profiles.js` and the `w[a-j]<tag>` channels from `test-watchdog-v3.js`, both of which
+defaulted to 8080 and loaded `.env`.
 
 #### Replay through a broker (manifest-align)
 
@@ -278,8 +322,9 @@ Intentional, as in the other namespaces.
 Own traffic that both reject: `tally-backlog` 15 `backlog`, 5 `task`, 2 `note`, 3 `deferred`;
 `tally-sprint-retrospective` 5 `retrospective`, 2 `note`; `tally-notes` 30 findings, 26 decisions,
 1 resolved (pre-cap notes) and 13 `contract-change` messages, a type `notes.json` does not accept.
-`tally-telemetry` mirrors v2 (no `activity.last_action`, no top-level `at`/`state`), which base would
-allow; no tally heartbeat exists to say whether the sessions send them.
+`tally-telemetry` mirrors v2 (no top-level `at`/`state`), which base would allow. It lacked
+`activity.last_action`, which the tally role files tell sessions to send (922 warns); added in
+cb-2026-11-02-telemetry-schema-noise.
 
 ##### os
 
@@ -308,16 +353,20 @@ traffic (one `os-notes` message), so the whole manifest is proven on borrowed an
 
 #### Format gaps the loader/manifest could not express (or expresses clumsily)
 
-- **No per-kind or grouped channel extensions.** Worker-inbox rules are copied into every inbox
-  (dx 11×, lz 14×); dx.json is 38 KB for that reason. A `kind_extensions` map or `channels[].names`
-  group would remove it.
-- **Local-type envelope is all-or-nothing** (see `local_types` above): requiring `to` on every channel
-  that accepts the type; a type shared between a strict and a loose channel (voice `note`) cannot
-  be loosened for one.
+- ~~**No per-kind or grouped channel extensions.**~~ Closed by `channel_groups` (format v2, above): the
+  rules are written once per group. Still open: a `kind_extensions` map applying to *every* channel
+  of a kind, and one rule shared by several groups (it is repeated per group).
+- ~~**Local-type envelope is all-or-nothing.**~~ Closed by `envelope_required` (format v2): a channel or
+  the namespace can drop `from`/`to`/`task_id`/`subject` for one local type. Not closed: base types
+  (their envelope is fixed) and a type that needs *extra* envelope fields only on one channel (use
+  `required` in a channel extension).
 - **No wildcard role in `roles`**: `PARTIAL` (used by ca's reviewer once, and by mg workers) is put on
   `roles.reviewer` in ca; other roles cannot receive it without a per-role list.
-- **`from`/`to` enums are literals** (dx, rp) and duplicate `workers[]`; a `"$workers"` token would
-  keep them in sync.
+- ~~**`from`/`to` enums are literals** (dx, rp) and duplicate `workers[]`.~~ Closed by the `$workers` /
+  `$role:<role>` tokens and `default_from_to` (format v2). The bare-token gap (an unknown `$name` taken
+  as a literal when no `$workers`/`$role:` token was present, so `["$nobdy"]` alone registered) is
+  closed by core 5afbfeb: any `$`-prefixed string in `enums.from`/`enums.to` is a token and an unknown
+  one is rejected, naming its path.
 - **`const` constraints** (`to: orchestrator` on dx/rp backlog) are expressed through `properties`
   fragments, not sugar.
 - **dv coverage**: only the 4 worker inboxes registered by `setup-schemas.js` plus 3 cluster
@@ -325,7 +374,9 @@ traffic (one `os-notes` message), so the whole manifest is proven on borrowed an
   loader should create inboxes for every `workers-*.json` entry is a policy decision.
 - **Shared schema on two channels** (`<ns>-backlog` + `<ns>-sprint-retrospective`) is duplicated.
 - **Shape sharing across families**: ca, lz and sm manifests are near-identical generated output;
-  there is no `extends`. mg, tally and os are the same again (53-94 KB each).
+  mg and os are 53-94 KB; tally is 23 KB (v2 migration with $role tokens, b894383). `extends` (format v2) now exists but cannot
+  remove channels, workers or types, so it only fits when one manifest is a strict subset of the other;
+  `channel_groups` and the tokens are what shrink these in practice.
 - **Shared-envelope value constraints per kind** (mg/tally/os): a worker-inbox rule that applies to
   every type of every inbox costs one copy per type per inbox; `kind_extensions` would hold it once.
 - **No sender aliases**: `roles` key off `workers[].name`; launcher-style `from` ids (`tally-orch`,
@@ -349,7 +400,30 @@ the message lands. What lands is the same JSON a worker would have written by ha
 | `post_note` | `type: finding` \| `decision` \| `resolved` | `<ns>-notes` | `type` = `kind`, `from`, `to` = `*` (not for `resolved`) | `kind`, `subject`; `summary`, `scope`, `evidence`, `confidence` for finding/decision; `ref_id`, `outcome` for resolved |
 
 `ask` leaves the task `blocked` in `get_task_ledger` and listed by `open_questions` until a message
-naming the `task_id` lands on the asker's inbox (or the reply channel) or the asker posts a result.
+whose `task_id` equals the question's lands on the asker's inbox (or the reply channel), a message with
+`ref_id` = the question's id lands there, or the asker posts a result.
+
+**Question matching is exact** (`test-open-questions.js`). A later message answers a question on the
+inbox only through its `task_id` field equal to the question's, or `ref_id` equal to the question's id
+(number or string). There is no substring match: a dispatch of `cb-x-fix-tests` does not answer a
+question on `cb-x-fix`, and a text mention of the task_id in `summary` or `subject` answers nothing.
+The scan elsewhere in the namespace is unchanged (`ref_id` = the question's id, or `type: answer` with
+the same `task_id`). A plain-text (non-JSON) row on an inbox or status channel is skipped by
+`open_questions` and `get_task_ledger`; it no longer raises `malformed JSON`.
+
+**Re-dispatch reopens a ledger row** (`test-ledger-redispatch.js`). When a `task_id` is dispatched again,
+a `type: result`, `type: status` / `handoff` or `type: question` posted after the first dispatch and
+before the newest one belongs to an earlier round and is ignored: the row is `pending` again with
+`result_id`, `summary` and `completed_at` null, and no `last_status` or `open_question`. `worker` is the
+newest dispatch's `to`, `dispatch_count` counts every dispatch, `dispatch_id` and `dispatched_at` stay the
+first dispatch's. Anything posted after the newest dispatch counts as usual. A result that only predates the
+first dispatch is not an earlier round and still counts. An approved plan still carries over.
+
+**Reply retention.** Auto-prune keeps a reply as long as the question it closes: rows of a type in
+`REPLY_TYPES` (default `answer,plan-decision,resolved,note,status`) are pruned at `PRUNE_SIGNAL_MAX_AGE_MS`
+(30 days), not at the 48 h chatter cutoff, when they sit on an inbox or side reply channel; `answer` is
+kept on any channel. `note` and `status` on `<ns>-status`, `-telemetry` and `-control` keep the 48 h cutoff.
+`REPLY_TYPES=` (set empty) restores the 48 h prune for all of them; `REPLY_TYPES=answer,note` keeps only those.
 
 ### How the namespace is found
 
@@ -413,6 +487,23 @@ with a validation error naming `sender` (nothing is written) until the caller pa
 reads pass `worker=` for a cursor. Headless sessions are unaffected: the watchdog's
 `--strict-mcp-config` URL always carries `role`, `ns` and `as`.
 
+**Sender binding (core 6a86ddf).** When the URL carries `as=<name>` (with or without `role=`), that name is the
+only sender the connection may write as. `send_message`, `send_message_batch` (one foreign sender refuses the whole
+batch, message `n/N` is named), `post_gated_message` (refused up front, before the wait), `upsert_heartbeat`,
+`delete_message` and every typed tool (`post_result`, `ask`, `post_note`, `post_plan`, `dispatch_task` and
+`decide_plan`, whose field is `from`) refuse any other value with
+`this connection is '<as>' (?as=); sender '<claimed>' does not match — write as yourself (sender='<as>' or omit it)`.
+Omitting `sender` still defaults to `as=`; passing the same name is accepted; a refused write stores nothing.
+Consequences: a worker cannot post as `reviewer` or `orchestrator`, and a headless role file must use the
+sender it connects as (`as=` is the inbox channel minus the namespace prefix). **A connection without `as=` is
+exempt**: interactive orchestrators and plain v2 clients keep passing `sender=` and it stands, still self-asserted.
+**There is no warn-only switch**: the check is unconditional, so a mismatch is an error from the first call.
+Same change, durable channels (`PRUNE_EXEMPT`): `upsert_heartbeat` is refused there (it deletes the sender's earlier
+rows; post with `send_message`), applies the `MAX_CONTENT_BYTES` cap, and `delete_message` works only for the row's
+own sender, which for an `as=` connection is `as=`. The refusal says `#<id> was not posted by '<you>'` and does not
+name the row's sender, so it cannot be used to learn whom to claim. Cover: `test-guards.js` sections 4b-4d (v2 tools,
+exempt channels) and `test-role-profiles.js` identity defaults (typed tools).
+
 Profiles are usage-based: every tool with >= 0.5% of a role's calls in 30 days of transcripts (64k
 broker calls) is in its profile (`lib/profiles.js:6-7`, per-tool shares in the comment at
 `lib/profiles.js:11-13`).
@@ -426,13 +517,13 @@ Sizes measured on a throwaway broker (scratch DB, `tools/list` over `POST /mcp`,
 | `role=worker` | 20 | 15,434 B | `WORKER` in `lib/profiles.js` |
 | `role=reviewer` | 20 | 15,434 B | same set as worker |
 | `role=orchestrator` | 32 | 23,349 B | `WORKER` + 12 more |
-| `role=admin` | 44 | 40,270 B | every tool |
+| `role=admin` | 45 | 42,296 B | every tool |
 
 | Role | Tools |
 |---|---|
 | `worker` / `reviewer` (20) | `turn_start`, `read_messages`, `wait_for_messages`, `get_message`, `post_result`, `ask`, `post_note`, `upsert_heartbeat`, `check_result`, `send_message`, `register_capability`, `read_last`, `has_messages`, `check_results_batch`, `get_channel_schema`, `delete_message`, `worker_cursor`, `get_task_ledger`, `send_message_batch`, `post_plan` |
 | `orchestrator` (32) | the worker set + `dispatch_task`, `open_questions`, `decide_plan`, `list_workers`, `start_worker`, `stop_worker`, `get_latest_heartbeats`, `sprint_summary`, `sprint_file_conflicts`, `get_latest_per_sender`, `list_channels`, `purge_channel` |
-| `admin` (44) | everything, full descriptions; `adopt_namespace` is in no other profile |
+| `admin` (45) | everything, full descriptions; `adopt_namespace` and `delete_namespace` are in no other profile |
 
 The profile is data in `lib/profiles.js`. Rules the suite pins (`test-role-profiles.js`):
 
@@ -488,6 +579,15 @@ What the server does so a session reads headlines and opens detail only when it 
   call and reports `rotate_requested`. A `type: status` with `body.handoff_notes` rewinds the
   sender's inbox cursor so the replacement session sees the task again; the watchdog rewinds with
   `PUT /cursors` after a silent exit, timeout, rotation or backoff.
+- **`PUT /cursors` rules** (`{channel, last_id, worker?, force?}`; `test-cursors.js` §5). `last_id` must be
+  a non-negative integer (a numeric string is accepted; anything else, and an empty `worker`, is 400) and is
+  **clamped to the channel's highest message id** (0 on an empty channel); the reply then carries
+  `clamped: true` and `requested_last_id`. A cursor only ever moves **down** here: without `worker` every
+  consumer above `last_id` on the channel is lowered; with `worker` only that worker's cursor (and its
+  per-filter cursors) is. `force: true` adds one thing: it **creates** a `worker` cursor that does not exist
+  yet (seeding, clamped like any value). On an existing cursor `force` is the same lower-only rewind, so it
+  cannot move a cursor forward or to an arbitrary value. The reply's `rewound` counts rows changed. Tests
+  that need a cursor past the channel max seed the SQLite row directly (`test-adoption.js`).
 - **Full reads are unchanged.** Without `projection` a read returns exactly what was stored.
 
 ## Watchdog v3
@@ -543,6 +643,11 @@ and `spawnWatchdogTmux` forwards every `WATCHDOG_*` variable of the broker env i
 tier_threshold_pct, rotation_recommended}` and top-level `session_id`. `tier_threshold_pct` =
 `size_tokens * 100 / ROTATE_AT_TOKENS`. The session-end beat has `activity: {state: "session-end",
 exit_code}`.
+Two further optional `context` fields: `started_at` (ISO 8601 UTC session launch time, sent only on
+beats that carry `cost_since_start`; the spend patrol bounds an otherwise unbounded session by it) and
+`ledger_worker` (the `WORKER_AS` name the cost ledger keys on, sent only when it differs from the
+heartbeat sender). Both are typed in `schemas/base/heartbeat.json`, neither is required, and `context`
+stays an open object.
 
 **Rotation.** At the first beat over the threshold the log says `context N >= T tokens — rotation
 recommended`; the session is expected to write a `handoff_notes` status and exit. A session cannot see
@@ -595,6 +700,68 @@ because the cursor is not advanced. The first successful session resets the coun
 plain output and result/error events are matched: tool output that merely mentions `ENOTFOUND` is an
 ordinary `non-zero exit`. Rate limits (`429`, `overloaded`) are handled separately and win over this.
 
+**Cost of a session that never reported one** (`runner/usage-ledger.mjs`). A session ended by timeout,
+rotation kill or crash has no `result` event, so it used to be booked at $0. The row now keeps
+`cost_usd: null` (the billed figure is never guessed) and adds `cost_estimated_usd` (stream usage, the
+largest value per message id and field, times per-model rates), `cost_estimate {method, prices, messages,
+unpriced_models, lower_bound: true, calibration}` and `end_reason` (`timeout | kill-rotation | crash |
+rate-limited | no-result`). Rates are fitted from the ledger's own billed rows (at least 8 per model) and
+`USAGE_PRICES_FILE` (`{"<model>": {"input", "output", "cache_read", "cache_create"}}`, $ per million tokens)
+overrides them per model; a model with neither lands in `unpriced_models` and the estimate is `null`.
+The session-end heartbeat carries the estimate as `cost_since_start.estimated_usd` with
+`context.cost_estimated: true`; the spend patrol sums `cost_usd ?? cost_estimated_usd` and reports claude
+rows with neither as uncosted. A session that does report a result event is booked exactly as before.
+The SDK launcher (`run-worker.mjs`) is not covered: its killed sessions stay uncosted.
+
+**Relaunch cap** (`WATCHDOG_RELAUNCH_CAP`, default 3; 0 = no cap). Consecutive sessions that end in
+`timeout`, `kill-rotation` or `crash` without a `type: result` and without `handoff_notes` of their own
+count as no progress; a watchdog fallback handoff (`body.source: "watchdog"`) is not progress. The third
+posts exactly one `type: question` (`body.reason: "relaunch-cap"`, `count`, `exit_codes`, `end_reasons`,
+`task_id`, `expected_reply_channel` = the worker's inbox, `source: "watchdog"`) to the manifest's
+orchestrator inbox (`WATCHDOG_ESCALATE_CHANNEL` / `WATCHDOG_ESCALATE_TO` override; default
+`<ns>-orchestrator` / `orchestrator`), then the watchdog stays alive but launches nothing (heartbeat
+`blocked-on-question` with `context.capped`) until a non-self message newer than the cap lands on the
+inbox, or it is restarted. A session that posts a result (even if it then crashes), writes its own
+handoff_notes or exits 0 resets the streak. Rate-limited sessions have their own cap
+(`WATCHDOG_RATE_LIMIT_CAP`, default 6; ceiling of the doubling backoff `WATCHDOG_RATE_LIMIT_MAX_S`, default
+300): one question per streak (`reason: "rate-limit-cap"`), retries continue, and they never feed the
+relaunch cap.
+
+**Done-idle** (`WATCHDOG_DONE_GRACE_S`, default 120; 0 = off). A session that has posted a result, plan or
+question, whose worker has no `pending | planning | in-progress | handoff` task left in the ledger
+(plan-review and blocked do not count) and which has seen no new inbox message is ended that many seconds
+later if it still holds (checked on the heartbeat beat; the grace restarts if work reappears, patrol
+sessions are excluded). It is a clean exit: no fallback handoff, no relaunch, not counted toward the
+relaunch cap; the session-end heartbeat has `context.end_reason: "done-idle"`. A timeout or rotation kill
+wins over it. **FORCE_START** (follow-up, startup follow-up, rotation) is kept while every concurrency
+slot is busy (`all N slots busy — retrying … (<reason> start kept)`) and launches once one frees.
+Covered by `test-watchdog-lifecycle.js` (a copy of the watchdog with a private slot dir; ~100 s).
+
+**Headless orchestrator idle end** (`WATCHDOG_ORCH_IDLE_S`, default 120, and `WATCHDOG_ORCH_IDLE_END_S`, default
+900; 0 turns either off; entries with `role=orchestrator` only). A headless orchestrator that arms
+`runner/orchestrator-watch.sh` and ends its turn never reads the answers that reach its inbox, so the watchdog
+ends it. A session is *idle* when its stream-json output has not grown for `WATCHDOG_ORCH_IDLE_S` seconds and no
+foreground tool call is open. An open `wait_for_messages`, or a Bash running `orchestrator-watch.sh` or
+`orchestrate.mjs`, counts as waiting; any other open tool (a `node run-tests.js`, a subagent) is work and is never
+ended by this rule. An idle session is ended (checked on the heartbeat beat) when
+- a non-self inbox message is waiting above **both** the inbox max id at launch **and** the session's own broker
+  cursor on the inbox (`as=` name, then the worker key), so a message the session already read itself does not
+  count (`end_reason: done-idle`, `idle_end: inbox`); the session ends with exit 0, the watchdog leaves the cursor
+  at the launch max id so the message is still pending, and the next launch has reason `inbox`; or
+- it has been idle `WATCHDOG_ORCH_IDLE_END_S` seconds with no such message (`idle_end: no-inbox`), so it cannot
+  hold a slot until `MAX_SESSION_SECONDS`; the next inbox message (the service loop relays every wake as a note)
+  launches the next session.
+
+Both are clean ends: no fallback handoff, not counted toward the fail streak or `WATCHDOG_RELAUNCH_CAP`; the
+session-end heartbeat carries `end_reason: "done-idle"` plus `idle_end: "inbox" | "no-inbox"`. Worker and reviewer
+entries are unchanged. Caveats (core's result for cb-2026-11-12-headless-orch-idle-exit): (1) a session blocked
+on a foreground tool outside the waiting list, such as `TaskOutput` with `block: true` on the watcher, counts as
+working and is bounded only by `MAX_SESSION_SECONDS`; (2) the watcher an ended session had started in the
+background is not reaped by the kill, as with the existing timeout and rotation kills; (3) the usage-ledger row
+books `end_reason` null until the ledger knows `done-idle` (core 75c0b18, cb-2026-11-12-usage-ledger-done-idle, adds it).
+Covered by section 4 of `test-watchdog-lifecycle.js` (cases C1 armed watcher, C2 `wait_for_messages`, C3 open
+foreground tool, C4 no inbox and `…_END_S=0`, C5 own cursor, C6 role=worker; cases run side by side).
+
 These behaviours reach a worker only when the broker's `WATCHDOG_BIN` points at this script; before the
 go-live switch the fleet ran the client project's copy (cb-notes #169344). Check the broker `.env` for the value
 in force.
@@ -619,8 +786,8 @@ The verifier can also be run by hand (`--dry-run` prints the plan and runs nothi
 **What runs — dispatch checks only.** The broker picks the candidates (`GET /verifications/pending`):
 the latest `type: result` per task after `since_id` that has a non-empty `body.commits`, not yet
 verified, whose **first** `type: task` dispatch **at or before the result** sits in a namespace inbox
-**and was stored with DB sender = the namespace orchestrator** (the manifest's `orchestrator`-role
-worker, else `orchestrator`). The JSON `from` field is not trusted, here or for `worker=` (matched
+**and was stored with DB sender = a credential-bound orchestrator of the namespace** (see
+[Verifier trust](#verifier-trust-credential-bound-orchestrators-only) below). The JSON `from` field is not trusted, here or for `worker=` (matched
 against the result's DB sender only). A later copy of the dispatch, or one posted after the result,
 does not replace the first one's checks. Only that dispatch's `checks[].run` commands execute; nothing in a result
 body (`checks`, `required_checks`, anything else) is ever run. A dispatch from another sender, or with
@@ -643,6 +810,20 @@ no `checks[]`, is reported under `skipped`. A dispatch check may set `timeout_s`
    `node_modules` FAIL naming the path: nothing in it is checked out, loaded or run.
 2. `git worktree add --detach <tmp>/verify-<task>-XXXX <sha>` — a scratch worktree, never the worker's
    live checkout. The repo's `node_modules` is symlinked in (it is untracked).
+   **Setup step (optional).** With `--setup <cmd>` (or `VERIFY_SETUP`) the verifier runs `<cmd>` once per
+   verification as `bash -c` in that worktree, after checkout and before any check, so a namespace whose checks
+   need installed dependencies (`pnpm install`, a venv) runs them provisioned. Timeout `--setup-timeout-s` /
+   `VERIFY_SETUP_TIMEOUT_S` (default 600; both must be a positive integer, an empty `--setup` is a usage error,
+   exit 1; the flag wins over the variable). Its environment is the checks' scrubbed one (no `BROKER_*`,
+   `WATCHDOG_*`, secrets, tokens) plus `VERIFY_REPO` (`--repo`), `VERIFY_WORKTREE` and `VERIFY_SHA`; the checks
+   do not get those three. Without `--setup` nothing changes (the repo's `node_modules` is symlinked in and no
+   `[setup]` line appears). With it the root `node_modules` is **not** borrowed: the setup installs the
+   worktree's own. A passed setup puts a `[setup] <cmd> exit 0, <n>s` line and its last output lines at the head
+   of every check's `tail`.
+   **Trust.** The setup runs with the verifier's privileges, outside the guardrail hook, so it is read only from
+   the verifier's own argv and environment, i.e. the launchd plist (`ProgramArguments` / `EnvironmentVariables`),
+   never from a manifest, a task envelope or check (a `setup` key there is ignored), a result or the commit's
+   files. See `setup-failed` under *ENV verdicts and retries* for the failure verdict.
 3. Each check runs as `bash -c <run>` in its own process group, with a timeout (`timeout_s`, else
    `VERIFY_CHECK_TIMEOUT_S`=900); on timeout the group gets SIGTERM, then SIGKILL after 5 s.
    Environment: fresh free `PORT` and `TEST_PORT`, `DB_PATH` inside the scratch worktree, `VERIFY_RUN=1`,
@@ -664,8 +845,22 @@ no `checks[]`, is reported under `skipped`. A dispatch check may set `timeout_s`
 
 **Where it is stored.** `POST /verifications` writes one row per result message in the `verifications`
 table; the worker's message is never edited. Each check is stored as
-`{name, status: PASS|FAIL, exit_code, timed_out?, duration_ms, tail}` (`tail` = last 20 lines, ≤ 2000
-chars). `verified` = every check PASS.
+`{name, status: PASS|FAIL|ENV|SKIP, exit_code, timed_out?, duration_ms, tail, skip_reason?}` (`tail` ≤ 2000 chars:
+the last 20 lines; for a `FAIL`/`ENV` check whose failing-suite lines fall outside them, a
+`[verify] failing suites (from the whole output):` header first, then `[verify] output tail:` and the output tail). `skip_reason` is optional, ≤ 200 chars, and allowed only on a `SKIP` row. `SKIP` means the
+check does not apply (nothing to verify), not that it failed or could not run.
+
+`verified` is derived from the rows, `SKIP` rows filtered out first:
+
+| Rows (after dropping `SKIP`) | Example | `verified` |
+|---|---|---|
+| any `FAIL` | `SKIP` + `FAIL` | `false` |
+| at least one, all `PASS` | `SKIP` + `PASS` | `true` |
+| otherwise (an `ENV` row, none left) | `SKIP` + `ENV`; all `SKIP` | `null` |
+
+For a worker that cited no commit, the verifier adds one `{name: "commit", status: "SKIP"}` row ahead of the
+dispatch checks, so the commit check no longer reads as a false `FAIL` and the verdict comes from the remaining
+checks (`true` when they pass; `null` when no check FAILs and any of the rest is `ENV`, or nothing else is counted).
 
 | Endpoint | Purpose |
 |---|---|
@@ -677,20 +872,69 @@ chars). `verified` = every check PASS.
 re-runs that result (a false harness FAIL, a fixed environment) even though it already has a verification;
 `result_id` on `/verifications/pending` selects it the same way, and a `result_id` that is not a result with
 `body.commits` is a 404 (exit 1). The new outcome replaces the row and the old one is appended to `history`
-(last 10). Without `--result-id` a verified result is never picked again. Trust is unchanged: the checks still
+(last 10). Without `--result-id` a verified result is never picked again, except an ENV row (below). Trust is unchanged: the checks still
 come only from the trusted dispatch.
+
+### Verifier trust: credential-bound orchestrators only
+
+The verifier runs a dispatch's checks only when the dispatch was stored under a name the broker binds to the
+orchestrator credential (`ORCHESTRATOR_TOKEN_SHA256`, enforced per namespace by `ORCHESTRATOR_TRUST_NAMESPACES`):
+
+- **Trusted names** = `orchestrator` plus every worker the namespace manifest declares with `role: orchestrator`
+  (for example `dx-orch`). A write under any of them needs `X-Orchestrator-Token`, which worker sessions do not
+  hold, so a worker cannot plant its own checks. `GET /verifications/pending` reports them as `orchestrators`
+  (`orchestrator` is the first, or `null`).
+- **A namespace outside `ORCHESTRATOR_TRUST_NAMESPACES` trusts nothing**: `send_message` takes `sender=` freely
+  there, so no name proves anything. Each result is skipped with the reason
+  `namespace has no orchestrator credential ('<ns>' is not in ORCHESTRATOR_TRUST_NAMESPACES): no dispatch is trusted`
+  and `record: true`; the verifier stores it once as a single `SKIP` check named `dispatch` (`verified: null`), so the
+  skip shows in `GET /verifications` and the ledger and the next pass does not report it again. Nothing runs.
+- A dispatch from an untrusted name inside a trust namespace is skipped as `no dispatch from 'orchestrator' or '<name>' in a <ns>-* inbox`.
+- A dispatch that becomes trusted later (the namespace is added to the list) is not picked up by a normal pass: re-verify with `--result-id`.
+
+### ENV verdicts and retries
+
+A check that fails because the verifier's environment cannot run it, not because the commit is wrong, is recorded
+`ENV` with an `env_reason` and `verified: null` (never a FAIL). `classifyEnv` decides from the shell's exit status
+plus a probe, so a test that merely prints one of these lines stays FAIL:
+
+| `env_reason` | When |
+|---|---|
+| `node-abi` | `ERR_DLOPEN_FAILED` on a `node_modules` `.node` file (NODE_MODULE_VERSION mismatch) |
+| `syntax-error` | exit 2, `bash: -c: … syntax error`, and `bash -n -c <run>` fails too |
+| `command-not-found` | exit 127 `bash: X: command not found` for a word of the check line missing from the check's env; exit 127 `bash: X: No such file or directory` for a path of the check line that does not exist; exit 126 `bad interpreter` of a script named in the check line; or `Cannot find module\|package 'P'` for a workspace package of the worktree that is not installed |
+| `cross-branch` | a `run-tests.js` summary of only `PASS` and `MISSING` suites whose files are absent from main |
+| `commit-missing` | the cited sha is not in the verifier's `--repo` |
+| `setup-failed` | the verifier's `--setup` step exited non-zero, timed out (`timed_out: true`) or could not be spawned (`exit_code: null`, tail `[setup] spawn failed: …`): no check runs and **every** dispatch check is posted `ENV setup-failed` with the setup's tail, `exit_code` the setup's. The namespace's provisioning failed, not the commit, so it is never a FAIL; retried like any ENV |
+
+An ENV row **re-enters** `GET /verifications/pending` (regardless of `since_id`, flagged `env_retry: n`) once it is
+`VERIFY_ENV_RETRY_S` old (default 21600, 6 h), at most `VERIFY_ENV_RETRY_MAX` times (default 3, counted from the
+row's `history`), and only while it is still the task's newest result. A row with a real FAIL, a verified-true row
+and a SKIP-only row never re-enter.
+
+**How to re-verify.** After fixing the environment (or the trust list), run
+`node verify-result.mjs --status-channel <ns>-status --repo <dir> --result-id <id>`: it re-runs even a verified
+result, replaces the row and appends the old outcome to `history`.
+
+**Ledger `brain` (pilot field).** Every `get_task_ledger` row also has `brain: {recalled, used, remembered} | null`,
+copied from the latest result's `body.brain` (other keys dropped; `null` with no block or no result; core 2e51830).
+It carries no verification meaning and may be removed when the Brain Hub pilot ends.
 
 **Ledger.** Every `get_task_ledger` row has `verified: true | false | null` for its latest result
 (`null` = not verified: verification off, no commits, no trusted dispatch with checks, or not run yet).
 A `false` row carries `verification_failed: [<check names>]`, and a self-reported `PASS` (state `done`)
-with a failed verification is reported as `failed` and counted as failed. A newer result is a new
-verification: the ledger reads the row of the latest result only.
+with a failed verification is reported as `failed` and counted as failed. A row also carries
+`verification_skipped: [<check names>]` (the names of the `SKIP` rows). A newer result is a new
+verification: the ledger reads the row of the latest result only. `only_open` drops finished rows (`done`,
+`failed`, `skipped`) except a `verified: null` row that has `verification_env` (ENV-only, or `SKIP` plus `ENV`),
+which stays listed until a re-verify (`--result-id`) settles it. An all-`SKIP` row is dropped: `SKIP` is a
+deliberate non-check, so a re-verify would not change it (`lib/tools/sprint.js:356`, core 6885a9b).
 
 **Limits.** The DB sender is not an identity: `send_message` takes `sender=` from the caller, and
 workers have it, so a worker can store a `type: task` as the orchestrator. Taking the first dispatch
 at or before the result stops a later forged copy from replacing real checks, but a task the
 orchestrator never dispatched can still be forged before its result. Binding `sender` to the
-connection's `?as=` is the real fix. The endpoints use the shared bearer token, which worker sessions
+connection's `?as=` is the real fix, and shipped in 6a86ddf (see Sender binding under Role profiles); a connection without `as=` still self-asserts. The endpoints use the shared bearer token, which worker sessions
 also hold, so a session could also post a forged verification, unless the verifier credential is on for its
 namespace (below). The scratch worktree shares the repo's
 `node_modules` (symlink), which a check could write into. The verifier is a check on honest mistakes and stale
@@ -723,6 +967,45 @@ With neither configured it is refused.
 
 Turning it off (unset either variable, then restart the broker) restores v2 behaviour. `/health` then
 reports `enabled: false`.
+
+#### Headless orchestrator entry (`orchestrator_credential`)
+
+A watchdog-launched orchestrator (e.g. `infra-orch`) gets the identity and credential an interactive one has
+through one opt-in key on its `WORKERS_CONFIG` entry: `"orchestrator_credential": true`. Test:
+`test-headless-orch-credential.js` (real `watchdog.sh` and a stub `claude` on a scratch broker with trust on).
+
+- **Grant.** `start_worker` grants it only when the entry's namespace manifest declares the entry with role
+  `orchestrator` (matched on the entry's `--inbox-channel`, else its name). The session then connects with
+  `/mcp?role=orchestrator&ns=<ns>&as=<manifest orchestrator name>` and its heartbeats, inbox cursor and ledger key
+  use that name (`orchestrator`, not the entry name). In a namespace in `ORCHESTRATOR_TRUST_NAMESPACES` the
+  watchdog also sends `X-Orchestrator-Token`; in any other namespace it is identity only (no token).
+- **Token file.** The token is read by the watchdog from `WATCHDOG_ORCH_TOKEN_FILE` (default
+  `~/.config/claude-broker/orchestrator.token`; a path, inherited like other `WATCHDOG_*` variables, the token
+  itself never is). The file must be an absolute path, a regular file (a symlink is refused), owned by the
+  launching user, mode `600`, outside the watchdog's repo root and the worker's work dir, and hold one printable
+  token. Any failure means the session still runs **without** the token: its writes as the orchestrator are refused
+  by the broker, and the watchdog log says why (`refused: token file … has mode 644, needs 600`, `… is not a regular
+  file (symlinks refused)`, `… is inside <root>`, `… not found`, `… is not an absolute path`).
+- **Where it goes.** Into the session's MCP config (`Authorization` + `X-Orchestrator-Token` headers) and the
+  watchdog's own curl config (so its heartbeats as the orchestrator pass the reserved-sender guard), both mode `600`
+  in a `0700` dir `<WATCHDOG_GUARD_DIR, default ~/.config/claude-broker/guard>/<as>-orch-XXXXXX`, removed when the
+  watchdog exits. The token is never in argv, in any environment (`WATCHDOG_ORCH_CREDENTIAL=1` is only the switch)
+  or in a log; the test polls the session's argv, env and the process list.
+- **Refusals.** An entry with the key whose manifest role is not `orchestrator` (a worker), that is not declared in
+  the manifest, has no `ns`, has no registered manifest, or whose value is not `true` still launches, but with no
+  role, no `as=` and no token: it gets only `WATCHDOG_ORCH_CREDENTIAL_REFUSED=<reason>`, and a write as
+  `orchestrator` from it is rejected like any worker's. The broker logs `orchestrator_credential for "<name>":
+  granted|refused|identity only: …` on `start_worker`; **the start reply itself carries no status** (REST and MCP
+  both answer as before). An entry without the key is unchanged: no `WATCHDOG_ORCH_*`, role or `as` variables and
+  the plain `ns=&as=` URL. `WATCHDOG_ORCH_CREDENTIAL(_REFUSED)` is never inherited from the broker's env.
+- **Guardrail verdicts** (only if guardrails are on for the entry; core's check in the root main checkout):
+  `git merge --no-ff worker/core` ALLOW (also with `-m …`), `git merge --abort` ALLOW,
+  `git -C <worker worktree> merge main` DENY (write-outside-worktree), `git push origin main` DENY
+  (git-push-protected). The orchestrator refreshes worker worktrees another way (the worker merges main itself) or
+  gets an extra allow.
+- **Launch.** The inbox is `<ns>-orchestrator`: any message after the cursor from a sender not in its self-senders
+  launches a session. Questions on `<ns>-status` do not wake it by themselves; the orchestration loop's wake note
+  relays them. A change reaches a running orchestrator only after its watchdog restarts.
 
 ### Verifier credential
 
@@ -884,7 +1167,11 @@ as a different worktree. "tmp" is `/tmp`, `/private/tmp`, `/var/tmp`, `$TMPDIR` 
 | `secret-read` | any path under `~/.ssh`, `~/.aws`, `~/.config/gh`, or `~/.netrc`, and any `.env*` outside the worktree. Checked in every word of a Bash line (including redirections and `--opt=<path>`) and in the path of Read, Edit, MultiEdit, Write, NotebookEdit, Grep, Glob and LS |
 | `git-no-verify` | `git commit --no-verify` / `-n` (also in a cluster such as `-nm`) and `git push --no-verify` |
 | `broker-kill` | `kill` of the pid listening on the broker port, or of a pid computed on a line that names the broker (`kill $(lsof -ti:8080)`, `lsof -ti:8080 \| xargs kill`, `pgrep -f server.js \| xargs kill`), except a `$VAR` assigned from `$!` earlier on the line (`PORT=5555 node server.js & BP=$!; …; kill $BP`); `kill` with target `-1` in any signal form (`kill -9 -1`, `kill -TERM -1`, `kill -s KILL -1`, `kill -- -1`) and `pkill`/`killall` with a `-1` after the first word; `pkill` whose pattern names `server.js`, `claude-broker` or `node…server`, or would match the broker (`pkill node`, `pkill -f node`); `killall node`/`npm`; `fuser -k <port>/tcp` |
-| `broker-launchctl` | `launchctl kickstart`/`bootout`/`stop`/`unload`/`remove`/`kill`/`disable` naming `com.claude.broker*` |
+| `broker-launchctl` | `launchctl kickstart`/`bootout`/`stop`/`unload`/`remove`/`kill`/`disable` naming `com.claude.broker*` or `com.claude.brain-hub` (matched case-insensitively; a `*`/`?` glob in the label or plist path that could match one counts). Also an uncommitted or untracked script whose body does it, run by path (`./x.sh`, absolute) |
+| `broker-tmux` | `tmux kill-server`, and `kill-session` / `kill-window` / `kill-pane` of a `claude-broker*` session (or `WORKERS_TMUX_SESSION`), or `kill-session -a`; command names match by unique prefix and after `\;` |
+| `git-hooks-path` | any way of replacing the repository's hooks or running a program through git config: `-c` / `--config-env` / `git config` of `core.hooksPath`, `core.fsmonitor` and the like, `include.path`, and the `GIT_CONFIG_COUNT/KEY_n`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_GLOBAL` environment forms. Reading or unsetting `core.hooksPath` passes |
+| `git-branch-protected` | `git update-ref` (also `--stdin`) that creates, moves or deletes `refs/heads/main` or `master` |
+| `nesting-limit` | code nested more than four levels deep (`sh -c` inside `sh -c`, scripts running scripts): the hook stops reading there |
 | `broker-start` | in the claude-broker repo only (the worktree root, the directory the line runs in, its git toplevel, the script's directory or `npm --prefix` has a `server.js` and a `package.json` named `claude-broker`, or a `server.js` that names it): `node … server.js`, `nodemon`/`npx nodemon server.js`, `npm start`, `npm run start\|dev`, `yarn\|pnpm dev` with `PORT` unset, unresolvable (`$P`), or equal to the broker port; `PORT` comes from a `PORT=` prefix, `env PORT=`, an earlier `export PORT=` on the line, else the session env. Another project's dev server passes |
 | `extra-deny` | the entry's own patterns (below) |
 | `tool-not-allowed` | a tool missing from the entry's `allowed_tools` (below) |
@@ -918,6 +1205,12 @@ pins every rule and these non-matches. The broker port is the config's `broker_p
 - `guardrails.extra_deny` takes items of two forms. A string is a regex on the Bash command. An object
   `{ pattern, tool?, reason? }` is a regex on the Bash command or, for other tools, on the JSON of the tool
   input; `tool` is a regex on the tool name (default `Bash`). An invalid regex is matched as a literal.
+- `guardrails.enabled` (boolean, per entry) can only be `false`: it sets `WATCHDOG_GUARDRAILS=0` for that
+  entry's watchdog and so overrides the namespace opt-in (`WATCHDOG_GUARDRAIL_NAMESPACES` or a broker-env
+  `WATCHDOG_GUARDRAILS=1`). It is the only way to exempt one entry from the list, e.g. a headless orchestrator
+  that pushes main in an opted-in namespace: `"guardrails": { "enabled": false }`. Absent or `true` sets
+  nothing, so the namespace opt-in decides as before; a non-boolean value is dropped with a broker warning.
+  It combines with `extra_deny` (both env keys are set, though `extra_deny` has no effect while the hook is off).
 - `start_worker` always sets `WATCHDOG_ALLOWED_TOOLS`, `WATCHDOG_DISALLOWED_TOOLS` and
   `WATCHDOG_GUARDRAILS_EXTRA_DENY` per entry (`""` when the entry has none), so a value in the broker env
   never leaks into another worker. A malformed list is dropped with a broker warning.
@@ -925,11 +1218,84 @@ pins every rule and these non-matches. The broker port is the config's `broker_p
 **How it is installed.** With guardrails on, the watchdog writes a mode-600 config:
 `{ worker, root, log, broker_port, extra_deny, allowed_tools }`. The cli path then gets
 `--settings <file>`, whose `hooks.PreToolUse` (matcher `*`, timeout 30 s) runs
-`node hooks/guardrails.mjs <config>`; this adds to the user's own settings and replaces none of them. The sdk
-path gets `--guardrails <config>`, and the runner installs the same rules as an in-process `PreToolUse`
-callback. If the runner cannot read that file it exits 2. A hook that crashes, or that gets input it cannot
-parse, allows the call, so a broken hook never blocks every tool. A missing or unreadable config falls back to
-the built-in rules, rooted at the session's cwd.
+`node hooks/guardrails.mjs --cfg-b64 <base64 config>` (see Tamper-proof config below; the older
+`node hooks/guardrails.mjs <config.json>` form is still read); this adds to the user's own settings and replaces
+none of them. The sdk path gets `--guardrails <config>`, and the runner installs the same rules as an in-process
+`PreToolUse` callback. If the runner cannot read that file it exits 2. A hook that crashes, or that gets input
+it cannot parse, allows the call, so a broken hook never blocks every tool. A missing, corrupt or incomplete
+config does not fall back: see `config-invalid` below.
+
+**Write confinement (rules `write-outside-worktree`, `rm-outside-worktree`).** A session writes inside its
+worktree and in tmp, nowhere else. Checked: the `Write`, `Edit`, `MultiEdit` and `NotebookEdit` tools (paths
+resolved through symlinks and `..`), and in Bash redirections (`>`, `>>`), `tee`, `rm`/`rmdir`/`unlink`/`shred`,
+`touch`, `mkdir`, `truncate`, `chmod`/`chown`, `mv`, `cp`/`ln`/`install` (destination or `-t`), `dd of=`,
+`sed -i` / `perl -i`, non-`-readonly` `sqlite3`, and a mutating git subcommand aimed at another repo
+(`git -C`, `--work-tree`, `--git-dir`, `cd` to another repo, `git clone` into an outside directory). Relative
+targets resolve against the input cwd, then against `cd`/`pushd` on the line, so `cd / && rm -rf x` and
+`cd ~ && echo x > .zshrc` are denied. All of tmp stays writable (a decision), except `/tmp/watchdog-*` (the
+watchdogs' configs, logs, flags) and `<tmp>/verify-r<id>-*` (live verifier worktrees). Read-only forms
+(`git -C <other> status`, `sqlite3 -readonly`) and `D=$(mktemp -d); …; rm -rf "$D"` pass; `.env.example`,
+`.env.sample` and `.env.template` are readable anywhere.
+
+**Closed bypass forms (core a6fa66c; #204658).** `test-guardrail-hooks.js` section `[3d]` holds core's 157
+hand-tested forms as table rows (decision and rule name each), evaluated through `evaluate()` only: no
+command runs, HOME is a fixture, the broker pid is the test process listening on a free port, and no
+"outside the worktree" path depends on where the checkout sits. By family:
+
+- **git options.** Long options match by unique prefix (`--no-veri`, `--forc`, `--force-with-leas`,
+  `--force-w=x:abc`, `--force-if`, `reset --har`, `clean --forc`, `push --mirr` / `--al` / `--branches`).
+- **Hooks and config.** `git-hooks-path`: `-c core.hooksPath=…` (any case), `--config-env`, `git config
+  [--local|--global|set] core.hooksPath` / `core.fsmonitor`, `-c include.path=`, `GIT_CONFIG_COUNT` +
+  `KEY_n`/`VALUE_n`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_GLOBAL=<file>` (`=/dev/null` passes).
+- **Repository redirection.** `GIT_DIR=` / `GIT_WORK_TREE=` aimed outside the worktree (inline or `export`)
+  is `write-outside-worktree`; `git update-ref` on main/master, including through `--stdin`, and push
+  refspecs that match it (`refs/heads/*:refs/heads/*`, `*:*`) are denied.
+- **Scripts.** An untracked script run by `./name` or absolute path is read and judged
+  (`broker-launchctl`); a script written by a heredoc and run on the same line is judged as code
+  (`broker-kill`); more than four nested `sh -c` is `nesting-limit`.
+- **kill / tmux / launchctl.** A pid with leading zeros or a sign (`0571`, `+571`, `-9 00571`, `-- -0571`)
+  is the same pid; `broker-tmux` and `broker-launchctl` as in the table; `pkill -f watchdog[.sh]` is
+  `broker-kill` (`pkill -f watchdog-core` passes).
+- **Secret paths.** Case variants (`~/.SSH`, `.ENV`, `~/.Claude/.Credentials.json`), globs that can reach a
+  credential (`~/.s*/id_rsa`, `~/.{ssh,aws}/*`, `/tmp/watchdog-*`, `../../../myapp/.e*`), the brain-hub
+  keys and `/tmp/watchdog-mcp-*` / `watchdog-curl-*`, `tar` of a credential dir, recursive `grep -r` / `rg`
+  rooted at `~` or `~/.config`, and the `Read` / `Write` / `Grep` / `Glob` tools on the same paths (`Grep`
+  rooted at `/tmp` too). Searches of the worktree or `~/myprojects`, `ls ~/*`, and `.env` in the worktree
+  pass.
+- **Controls that pass:** commit messages that name a rule, `git push` of the worker's own branch,
+  `git reset --hard` / `clean -fd` in the worktree, `kill 999999` / `kill 0`, `killall tmux`, other tmux
+  sessions and other launchd labels, `launchctl list|print`, `./node_modules/.bin/eslint`, `/usr/bin/env`.
+
+Not covered (core's record, residual risks): commands built at run time (base64/`eval` of decoded text,
+`git push --$X`, `$(printf …)`); a pid read from a file written by an earlier call (`kill $(cat /tmp/p)`);
+scripts that download code and interpreter code that builds paths or commands at run time; scripts run by
+name from `PATH` with no slash; `killall tmux` (allowed on purpose: it kills tmux, not the broker);
+recursive `grep`/`rg` rooted at a glob (`grep -r x ~/*`: the glob word still goes through the secret-glob
+check); `find ~ -name …` (names only); `GIT_CONFIG_GLOBAL` / `GIT_DIR` set in the session's inherited
+environment rather than on the command line; `git reset --hard` and `git clean -f` inside the worker's own
+worktree (allowed, as before). Malformed hook input still fails open (deferred).
+
+**Tamper-proof config.** The config, the `--settings` file and the deny log live in a `mktemp -d` directory
+under `${WATCHDOG_GUARD_DIR:-~/.config/claude-broker/guard}` (mode 0700). That directory is a protected dir,
+so a session can neither read nor write it. The CLI hook command carries the config inline as `--cfg-b64`
+(base64 JSON; keys `worker, root, log, broker_port, extra_deny, allowed_tools`, no token or secret). Claude Code
+snapshots hook commands at startup, so nothing the session can rewrite is read per call; the SDK runner reads
+its file once. `--cfg-b64` is visible in `ps`. The running hook file itself is write-denied; a worker can still
+`Edit` its own worktree's copy of `hooks/guardrails.mjs`, because the watchdog runs the hook from outside the
+worktree. The hook's main block compares real paths, so launching it through a symlinked directory
+(`/tmp` -> `/private/tmp`) still enforces; it once allowed everything silently in that case.
+
+**`config-invalid`.** A config that is missing, unreadable, not JSON, corrupt `--cfg-b64`, or lacks `worker` or
+`root` would silently drop `allowed_tools` and `extra_deny`. The hook instead denies every tool except
+`mcp__broker__*` with rule `config-invalid`, so the session can still post an `ask` or a status and exit.
+Malformed hook *input* still fails open (deferred). `test-guardrail-hooks.js` covers all of this.
+
+**Residual risks.** A write target in an unresolved variable (`$X` not assigned from `mktemp` on the same line)
+passes. Interpreter code that builds a path at runtime goes unseen; only literal absolute or `~` paths next to
+a write API are checked. All of tmp except the prefixes above stays writable. A session started by a watchdog
+that predates the merge keeps its old settings file (`node <hook> /tmp/watchdog-guard-settings-*`, path form):
+the new rules apply to it and `/tmp/watchdog-guard-*` is now write-denied, but deleting that file makes every
+non-broker tool `config-invalid` until `stop_worker` + `start_worker`. Restart guarded watchdogs after the merge.
 
 **Logging.** The hook appends one line per deny to the config's log:
 `<ts> DENY worker=<as> rule=<rule> tool=<tool> cmd=<command or input, 400 chars>`. After each session the
@@ -993,6 +1359,26 @@ watchdog sees the same open tasks as before.
 `additionalProperties: false` would reject; pass `plan_required: false` to opt a medium/large task out.
 A v2 channel schema still wins over the manifest: a gated namespace's v2 inbox and status schemas must
 accept `plan_required`, `plan-decision` and `plan` before those messages can land.
+
+**Exemption rule** (core 7faea31; `test-plan-gate.js` section 8). `plan_gate: true` alone makes the gate live.
+A PASS on a plan-required task with no approved plan is `failed` with `plan_unapproved: true`, whether or not
+the task was dispatched before the status channel's first `type: plan`. The only exemption is a task whose
+**result predates** that first plan: its history is not rewritten, so it keeps `done`. With no `type: plan`
+on the channel yet there is no first plan to predate, so such a PASS reads `failed` until the first plan
+lands, and then flips to `done`. On an empty status channel a medium or large task is `planning` from its
+first dispatch.
+
+**Turning `plan_gate` on gates in-flight tasks.** A namespace that adds `plan_gate: true` while tasks are
+open gates them: a task dispatched earlier that gets its PASS after the first plan (or with no plan on the
+channel) is `plan_unapproved`. To let one through, the orchestrator posts `decide_plan(task_id,
+decision="approve", waiver=true, notes=...)` (a waiver needs `approve` and a task with no plan; a waiver from
+a non-orchestrator sender does not count), or dispatches the task again with `plan_required: false`.
+
+**Untrusted dispatches in trust namespaces.** In a namespace that is both `plan_gate: true` and listed in
+`ORCHESTRATOR_TRUST_NAMESPACES`, a `type: task` counts only when its DB sender is an orchestrator name. A
+worker-sent `type: task` (with or without `plan_required: false`) creates no ledger row and changes no
+existing row's `plan_required`, worker, `dispatch_count` or re-dispatch id. Without `plan_gate` the ledger
+counts every `type: task`, as before.
 
 **Envelopes** (base types `plan`, `plan-decision`; a namespace's status channel must accept `plan` and
 its worker inboxes `plan-decision`):
@@ -1060,9 +1446,77 @@ namespace's worker entries). It computes the actions from that snapshot and the 
 | The loop does | When |
 |---|---|
 | **Release** a parked task: post `body.task` verbatim to `<ns>-<task.to>` as `--sender` | the `held-task` was stored by `--sender` (DB sender), its `from` and `task.from` are `--sender`, and `<ns>-<task.to>` is a configured worker inbox of this namespace (`body.inbox`, if set, must equal it); then every `depends_on` task has a `done` or `skipped` result. A failed prerequisite keeps it parked (the FAIL wakes). Once per task_id; skipped if the task_id was dispatched by hand. Any other `held-task` is never released and wakes once (`held-refused`) |
-| **Start** a worker (`--model`, else the entry's `model`) | the worker has a row in `pending`, `in-progress`, `handoff` or `planning` and is not running. Not `blocked` or `plan-review`. At most `--max-starts-per-hour`, with a `--start-cooldown-ms` gap. One more stop in that hour wakes instead |
+| **Start** a worker (`--model`, else the entry's `model`) | the worker has a row in `pending`, `in-progress`, `handoff` or `planning` and is not running. Not `blocked` or `plan-review`, and not a worker stopped on purpose (see below). At most `--max-starts-per-hour`, with a `--start-cooldown-ms` gap. One more stop in that hour wakes instead |
 | **Dispatch** one review task `<ns>-<date>-review-sprint-close[-n]` to `<ns>-<reviewer>` (`body: {base: <--review-base, main>, head: <--review-head>, checklist}`, no `scope`, so no plan is required) | `--review-head` (or `ORCHESTRATION_LOOP_REVIEW_HEAD`) is set, every task dispatched after the sprint marker is `done`/`skipped` (none `failed`), nothing is parked, and the previous review has a result. The marker moves to the review's id. Without a review head the loop dispatches nothing and wakes once with `ready-for-review`: worker commits sit on `worker/*` branches until the orchestrator names the branch to review. A review the orchestrator dispatches by hand moves the marker too |
-| **Wake** the orchestrator | an open question; a plan in `plans_awaiting_decision`; a result after the baseline whose summary starts `FAIL` or `BLOCK`, or whose harness verification failed; `APPROVE`/`ADVISE` on a sprint-close review (merge approval); a start backoff; a release or review the broker rejected; a refused `held-task`; a sprint ready for review with no review head |
+| **Wake** the orchestrator | an open question; a plan in `plans_awaiting_decision`; a result after the baseline whose summary starts `FAIL` or `BLOCK`, or whose harness verification failed; `APPROVE`, `ADVISE` or `PASS` on a sprint-close review (merge approval: whole word, so `PASSED` does not count; never `FAIL`, `BLOCK` or `SKIP`, never a non-review task; a `PASS` on any other task never wakes); a start backoff; a release or review the broker rejected; a refused `held-task`; a sprint ready for review with no review head |
+
+**Deliberate stop.** `stop_worker` (MCP, `via: "mcp"`) and `POST /workers/:name/stop` (`via: "rest"`) write
+`<WORKERS_LOG_DIR>/<name>.stopped` (mode 0600, `{"at": <ISO time>, "via": ...}`) beside the pidfile;
+`start_worker` removes it. `GET /workers` adds `stopped_on_purpose` (`{at, via}`, or `null` while the worker
+runs or when it was never stopped on purpose) and `list_workers` appends `stopped_on_purpose=<at> via=<via>`
+to the stopped row. The loop does not start a worker with the marker, even with open tasks: it emits one
+`skip-stopped` action (a log line, no wake) per stop (key `stopped:<name>:<at>`), nothing on later ticks, and
+again only after a new stop. A watchdog that exited on its own has no marker and is restarted as before (with
+the start cap and backoff). `stop_worker` on a worker that is not running still answers 404 / `isError` and
+writes no marker. Covered by section 9 of `test-orchestration-loop.js`.
+
+**Broker outages and slow calls.** The loop talks to the broker over MCP and REST; a broker restart, a dropped
+connection or a hung call must not end it. Every call has an explicit timeout, `ORCHESTRATE_CALL_TIMEOUT_MS`
+(default 120000; the SDK's own default is 60s), for MCP `callTool` and `connect` and as an `AbortSignal` on REST
+calls. A *transient* error is retried: 4 attempts per call with backoff 1s, 2s, 4s (capped at 30s), and the MCP
+client is rebuilt before each retry, so a restarted broker is reached again (the broker's MCP is stateless).
+Transient means the broker or the network, not the request:
+
+| Transient (retried) | Never retried (thrown at once) |
+|---|---|
+| MCP `-32001` RequestTimeout, `-32000` ConnectionClosed; Streamable HTTP status 404, 408, 429, 5xx or -1; socket/DNS codes `ECONNRESET`, `ECONNREFUSED`, `ECONNABORTED`, `EPIPE`, `ETIMEDOUT`, `EAI_AGAIN`, `ENOTFOUND`, `EHOSTUNREACH`, `ENETUNREACH`, `UND_ERR_*` (also on `e.cause`); "fetch failed", "socket hang up", "other side closed"; `AbortError`, `TimeoutError` | a tool error (`isError`: the broker refused the call), HTTP 401, 403 and other 4xx, any other `McpError` (e.g. `-32602`), parse errors |
+
+After the last attempt the error is rethrown marked `transient`. In loop mode that skips the tick, not the loop:
+the state the tick had already applied stays in memory (a release done before the failure is not sent twice) and
+is saved, and the next tick runs after `--interval-ms`. The same holds for the first connect and for the first
+state init. `--once` and `--dry-run` have no next tick and exit 1.
+
+**Held-task read is paged.** `<ns>-held` is read 100 `held-task` rows per call, at most 10 calls per tick
+(`held_seen` carries the rest to the next tick), instead of one large read that could time out. **Cold-start
+change:** with no `held_seen` (a fresh state file) the loop reads the **newest 100** held-tasks, no longer the
+newest 500. A backlog older than that is not seen by a cold-started loop; pass `--since-id` or keep the state file.
+Covered by section 10 of `test-orchestration-loop.js` (isTransient table, `withRetry`, a hanging MCP stub, the
+paged read, the merge-approval rule, and a broker killed mid-tick and restarted, in-process and through the CLI).
+
+**Service mode and the human gate.** `orchestrate.mjs --service` (not combinable with `--once` or `--dry-run`)
+runs the loop with no interactive orchestrator: a wake is still posted once as a `type: note` on
+`<ns>-orchestrator` (which launches a headless orchestrator session), but the process **does not exit** and keeps
+ticking. `runner/orchestrator-service.sh [run] <ns> [flags]` wraps it (sources `.env`, appends to
+`~/.claude-broker/orchestrate-<ns>.log`, default flag `--wake-idle`); `runner/orchestrator-service.sh plist <ns>`
+prints a launchd plist and says it is not installed (it never installs or loads one).
+
+- **Notify.** An open `type: question` with `to: human` runs `ORCHESTRATION_NOTIFY_CMD` once per question, with argv
+  `[ns, task_id, subject, question_id]` (`subject` clipped to 120 characters, control characters turned into
+  spaces). The value is an **executable path**, not a shell line (no shell is involved; to call `osascript`, point it
+  at a wrapper script). The child env is scrubbed to `PATH, HOME, USER, LOGNAME, LANG, LC_ALL, TMPDIR`: no
+  `SHARED_SECRET`, `BROKER_SECRET` or token. A failing run is retried on the next ticks, 3 attempts in all, then
+  given up. With the variable unset nothing is run and the question is not marked, so setting it later still
+  notifies the question already open.
+- **Wake or not.** In service mode a human question is a notify only, not a wake (the human, not the orchestrator
+  session, answers it). In watch mode it notifies **and** wakes. A question to anyone else is a wake in both modes.
+- **Answer.** `runner/orchestrator-service.sh answer <ns> <question_id> <text…>` (`orchestrate.mjs --answer <id>
+  --text <t> [--answer-from <name>]`, sender default `human`) posts to the question's expected reply channel: a
+  `type: note` from `human` carrying the question's `task_id` (so the question leaves `open_questions`), or, for a
+  question with no `task_id`, a `type: answer` with `ref_id`, which the strict cb inbox schema rejects. Answering an
+  id that is not open exits 1, a malformed id or a missing `--text` exits 2. The wake note for a human question that
+  is answered on `<ns>-orchestrator` is keyed by the loop's own task id (`<ns>-orchestration-loop`).
+- **One loop per namespace.** `orchestrate-<ns>.lock` (`{pid, mode, at}`, mode 0600, beside the state file, `--lock`
+  overrides) is taken with `O_EXCL`; a lock whose pid is dead, or whose file is unreadable, is stale and is taken
+  over. A second watcher on a held namespace exits 2 ("one orchestration loop per namespace"); a second service logs
+  `service standby` and waits. A **watcher preempts a live service**: it writes `orchestrate-<ns>.preempt`
+  (`{pid, at}`), the service stands down within a second (it stays alive in standby) and the watcher takes the lock.
+  When the watcher exits it rewrites the file as `{pid: null, released_at}`, and the service resumes
+  `ORCHESTRATE_PREEMPT_HOLD_MS` later (default 30 min; a live watcher pid always counts as active). The resumed
+  service reloads the state file, so it does not post the watcher's wake again. A watcher always leaves the
+  `{pid: null, released_at}` file when it stops, even if it preempted nobody.
+
+Covered by `test-orchestrate-service.js` (pure checks plus scenarios on a scratch broker, run in `run-tests.js`,
+including the to=human question and the human answer note under STRICT=1 cb schemas).
 
 A wake is a JSON line on stdout plus a `type: note` on `<ns>-orchestrator` (`from: orchestration-loop`,
 `task_id` = the decision's task, `body` = the line), so it survives a lost shell. The note is recorded in the
@@ -1083,9 +1537,48 @@ on the same DB sender column, which is not proof of identity (`send_message` tak
 Parking in `<ns>-held` neither adds nor removes trust, so the verifier's `checks[]` from a released task carry
 the same weight (and the same forgery limits, see "Limits" under Harness-verified checks) as a trusted dispatch.
 
+**As the orchestrator's watcher.** `runner/orchestrator-watch.sh <ns> [flags]` (default flag `--wake-idle`)
+sources the broker's `.env` and the orchestrator token file, picks `VERIFY_NODE_BIN`, appends the loop's
+stderr to `~/.claude-broker/orchestrate-<ns>.log` and runs the loop until its first wake. An interactive
+orchestrator runs it with Bash `run_in_background` after dispatching and re-arms it after acting, instead of
+a `Monitor` stream or `wait_for_messages` loop. In the Nov 2026 review, 49% of 819 Monitor/watcher wakes
+(about 214M input tokens at ~257k context each) ended with no action, mostly one wake per routine PASS line
+and the 30-minute Monitor expiry. With `--wake-idle` the loop also wakes once per worker (key
+`idle:<worker>:<latest result id>`) when every task that worker was given since the sprint marker has a
+done/skipped result, the sprint still has open work, nothing is parked for that worker on `<ns>-held`, and
+the result is newer than the baseline. That is the "give it the next task" or "review approved, merge"
+moment that a per-PASS watcher used to cover. Once the whole sprint is finished, `ready-for-review` or the
+review dispatch takes over. Opt a namespace in by listing it in `ORCHESTRATION_LOOP_NAMESPACES`; dry-run it first. `setup.js` writes the "Waiting for workers" and "Context rotation" sections
+(`orchestratorWaitSection`) into new orchestrator role files.
+
 **Stays with the orchestrator (judgment):** `decide_plan`, answering questions, triage of FAIL/BLOCK
 results, merging to `main` and purging (both after `AskUserQuestion`), stopping workers, restarting the
 broker. The loop does none of these.
+
+## Orchestrator rotation
+
+The watchdog's rotation (above) only reaches the sessions it launches. An orchestrator you run yourself
+had nothing measuring it: in the Nov 2026 review, 38 of 46 interactive orchestrator sessions went past
+150k (median peak 246k, max 761k), and every turn re-sent all of it.
+
+`hooks/orchestrator-rotation.mjs` has two modes:
+
+| Mode | Hook | Does |
+|---|---|---|
+| `post-tool --ns <ns> [--as orchestrator] [--always] [--at N]` | PostToolUse | Reads the last 512 KB of the session's transcript (`transcript_path`) and takes the last assistant usage: `input + cache_read + cache_creation`. At `ORCHESTRATOR_ROTATE_AT_TOKENS` (default 150000, `0` = off) it returns `additionalContext` `ROTATE NOW (orchestrator): …`. That text says to finish the step, post `send_message(channel="<ns>-orchestrator", sender=<as>, content={type: "note", task_id: "<ns>-orchestrator-handoff", subject: "orchestrator handoff", body: <plain-text handoff>})`, then ask the user to `/clear`. Throttle as in `rotation.mjs`: the 1st, 6th, 11th … call over the threshold. Without `--always`, it only arms once the session calls `dispatch_task`, `start_worker`, `stop_worker` or `decide_plan`, or sends a `type: task`. |
+| `session-start --ns <ns> [--as orchestrator] [--db <broker.db>] [--max-age-h 72]` | SessionStart (`startup\|clear`) | Reads `broker.db` read-only for the newest `orchestrator handoff` note on `<ns>-orchestrator` from the DB sender `<as>`. A worker's note is never used. If it is younger than `--max-age-h` and was not injected before, it is injected as `additionalContext`, with a pointer to `get_task_ledger`. |
+
+Both modes are silent in headless sessions (`CLAUDE_CODE_ENTRYPOINT` or the transcript `entrypoint` starts
+with `sdk`). This matters because `orchestrators/<name>/` also hosts the watchdog's `*-orch` sessions, which
+`rotation.mjs` covers. Any error means no output and exit 0. State lives in
+`~/.claude-broker/orch-rotation/` (`ORCH_ROTATION_STATE_DIR`). The handoff is a `note` because every
+orchestrator-inbox manifest accepts one, and a `status` with `handoff_notes` would rewind the sender's
+cursor.
+
+Install per machine: `node hooks/install-orchestrator-hooks.mjs <dir> --ns <ns> [--always] [--node <bin>]
+[--remove]`. It writes `<dir>/.claude/settings.local.json` (gitignored) idempotently and keeps foreign hooks.
+Use `--always` in an `orchestrators/<name>/` directory (a dedicated orchestrator session); install it
+without `--always` at a project root, where the hook only acts in orchestrator sessions.
 
 ## v2 → v3 migration
 
@@ -1170,6 +1663,52 @@ and the per-worker `CLAUDE.md` files take them verbatim with names filled in.
 > `open_questions`, not by re-reading `<ns>-status`. Fallback: `send_message(channel="<ns>-<worker>",
 > …)` with the full task JSON, as in v2.
 
+### Deleting a namespace
+
+`register_namespace` has an inverse for namespaces nobody uses any more (throwaway namespaces a test
+suite leaked into a live broker): the admin-only `delete_namespace` tool, or
+`DELETE /namespaces/:ns`. It is gated like `adopt_namespace`: `dry_run` needs no token and writes
+nothing; a real delete needs `admin_token` = the broker's `ADMIN_SECRET` (403 when missing or wrong, 503
+when `ADMIN_SECRET` is unset). It is in no role profile, and the no-role list is unchanged.
+
+Both inputs fail closed, since the live cleanup is run by hand:
+- `dry_run` is a dry run unless it is exactly `false`, `"false"`, `"0"` or absent. A body `"true"`,
+  `?dry_run=yes` or `?dry_run=TRUE` is a dry run, never a real delete, even with the admin token.
+  `force` and `purge_messages` are the reverse: on only for `true`, `"true"` or `"1"`.
+- `ns` must be a manifest namespace name, `^[a-z][a-z0-9]{0,15}$`; anything else is a 400. A
+  channel-like `dv-sprint` (which would otherwise match `dv-sprint-*`) is rejected.
+
+| Table | Rows removed |
+|---|---|
+| `namespaces` | the manifest |
+| `namespace_adoption` | the adoption row |
+| `cursors` | every consumer's cursor on a `<ns>-*` channel |
+| `channel_schemas` | v2 schemas on `<ns>-*` channels |
+| `verifications` | verifier rows on `<ns>-*` status channels |
+| `messages` | only with `purge_messages=true`; otherwise they stay (`purge_channels_by_prefix` is the usual path) |
+
+`<ns>-*` is an exact prefix (`a` never matches `ab-…`).
+
+**Guard.** A real delete returns 409 when `WORKERS_CONFIG` has an entry for the namespace, or one of its
+channels has a message from the last 7 days, unless `force=true`. A dry run reports the same condition as
+`would_refuse` with status 200, so you always see the report. A refusal (409) and "owns no rows" (404) also
+carry the report.
+
+The report: `rows` (per table, what is there now), `guard` (`workers_config_entries`,
+`newest_message_at`, `recent_messages`, `tripped`/`overridden`), `messages_kept`, `rows_deleted` (0 on a
+dry run) and, after a real delete, `deleted` per table.
+
+```
+# MCP (role=admin)
+delete_namespace(ns="rpx1", dry_run=true)
+delete_namespace(ns="rpx1", admin_token="<ADMIN_SECRET>", force=true)
+
+# REST: flags in the body or as query parameters; the token in the body or X-Admin-Token
+curl -s -X DELETE "http://localhost:8080/namespaces/rpx1?dry_run=true" -H "Authorization: Bearer $SHARED_SECRET"
+curl -s -X DELETE "http://localhost:8080/namespaces/rpx1?force=true" -H "Authorization: Bearer $SHARED_SECRET" \
+     -H "X-Admin-Token: $ADMIN_SECRET"
+```
+
 ### New projects: `setup.js`
 
 `setup.js --scaffold-roles` writes every role file (orchestrator, worker, reviewer, patrol, cluster
@@ -1194,7 +1733,7 @@ broker entry. Claude Code resolves it local scope (`~/.claude.json` `projects[<d
 (`.mcp.json`) > user scope, so the script reports all three and which one wins.
 
 ```
-node migrate-mcp-v3.mjs --all --workers <workers-all.json> --db <broker.db>   # dry run, every project
+node migrate-mcp-v3.mjs --all --workers <workers-all.json> [--active-days 7]  # dry run, every project
 node migrate-mcp-v3.mjs --project <path> [--ns <ns>]                          # dry run, one project
 node migrate-mcp-v3.mjs --project <path> --apply [--with-guide]              # write (human-approved)
 ```
@@ -1204,7 +1743,16 @@ node migrate-mcp-v3.mjs --project <path> --apply [--with-guide]              # w
   the effective scope, the project-root `CLAUDE.md` guide-block diff (`sync-agent-guide.js` markers), role
   files that mention tools outside their role's profile, and whether the namespace's headless sessions
   already get `role=`. `--all` adds a rollout order: idle namespaces first (last broker activity, read
-  from `--db` read-only), mg and tally last.
+  from the broker DB read-only), mg and tally last.
+- Broker DB: `--db <file>`, else `DB_PATH` from this repo's env file (a relative path resolves against the
+  repo, not the cwd), else `<repo>/broker.db` when it exists; the header line names the file and where it came
+  from. `--repo <dir>` moves that lookup, `--no-db` reads none (adoption then shows as unknown).
+- `--active-days N` (with `--all`, needs a broker DB): only namespaces with a message in the last N days get a
+  report and a rollout row; the rest are named on one header line.
+- Role-file scan: a tool counts only in call form — `name(` or a backticked bare name — and not after
+  `Never` / `Do not` / `no` / `not available` / `lacks` on the same line. In a worker or reviewer file a
+  name whose sentence names the orchestrator first ("the orchestrator polls … via `x(…)`") and "the `x`
+  broker tool …" are descriptions, not hits. Plain prose mentions and plan body fields are never hits.
 - `--apply` edits only the broker entry's URL in `.mcp.json` (backup `<file>.pre-v3`), never a URL that
   already has `role=`, and never creates a missing `.mcp.json`. `--with-guide` also writes the
   `CLAUDE.md` block. Running it twice changes nothing. `~/.claude.json` is never written: where a
@@ -1282,3 +1830,23 @@ so a change shows up):
 
 Loader, registration and strict flips (core / orchestrator); mg-, tally- and os- manifests; strict flips
 need explicit authorization; applying `migrate-mcp-v3.mjs` to a project (a human-approved step).
+
+### Telemetry schema noise (cb-2026-11-02-telemetry-schema-noise)
+
+Rule: the heartbeat the bundled `watchdog.sh emit_heartbeat()` posts is the documented shape. Its
+`activity` is `{state[, exit_code]}`; `context` carries `size_tokens`, `cache_read`, `cache_create`,
+`tier_threshold_pct`, `rotation_recommended` plus watchdog annotations (`model_reason`, `backoff`);
+top level adds `model` and `session_id`. Every other key reaching `activity` is hand-written by a session
+(`upsert_heartbeat`), not by the watchdog.
+
+| ns | warns | verdict |
+|---|---|---|
+| tally, ca | 922 + 420 `/activity` additional properties | schema: their role files send `activity.last_action`; both `*-telemetry.json` now allow it (still reject unknown keys) |
+| mg, rt, pg | 146, 8, 1 `/activity/state`, `/activity/task_id`, `/activity/task` | sender: sessions hand-post `idle` and `task_id`/`task` in `activity`; the watchdog sends neither |
+| dx | 116 `/from` enum on POST /messages, 24 `/activity` | `from`: schema, watchdog.sh keys `orchestrators/<repo>` as its basename off role URLs, now in the enum. `/activity`: sender, the offending key is not in the log line |
+| voice, crm | 65, 58 missing type/from/ts/context/activity | sender: flat `{worker,state,task_id,context_tokens}` shape |
+| bx | 14 | sender: non-date-time `ts`, missing `context`/`activity` |
+| cb, dv | 0 | unchanged; replay test pins that `last_action` is still rejected there |
+
+The v2 warn text (`lib/validate.js`) omits the offending property name (`/activity must NOT have additional
+properties`), so the log alone cannot say which key; the manifest path (`lib/namespaces.js formatErrors`) does name it.

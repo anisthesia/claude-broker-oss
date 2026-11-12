@@ -78,8 +78,24 @@
 #   WATCHDOG_JITTER_MAX  start-up jitter ceiling in seconds (default 20; 0 in tests)
 #   WATCHDOG_STREAM_JSON 1 (default): launch with --output-format stream-json --verbose so the
 #                   watchdog can read the session's real context size from its own stdout. 0: plain
-#                   text output (context size is then reported as 0, as before).
+#                   text output (context size is then reported as 0, as before; orchestrator idle end is off).
+#                   Orchestrator-role entries on the cli launcher also get --include-partial-messages.
 #   WATCHDOG_HEARTBEAT_INTERVAL  seconds between in-session heartbeats (default 30)
+#   WATCHDOG_DONE_GRACE_S  a session that has posted its result (or plan or question), has no open task left in the
+#                   ledger (plan-review / blocked do not count) and no new inbox message is ended this many
+#                   seconds later if that still holds — a clean end (end_reason done-idle), not a timeout:
+#                   no fallback handoff, no relaunch, not counted toward WATCHDOG_RELAUNCH_CAP.
+#                   Checked on the heartbeat beat. Default 120; 0 = off (wait for the session to exit).
+#   WATCHDOG_ORCH_IDLE_S  orchestrator-role entries on the cli launcher with WATCHDOG_STREAM_JSON=1 only (launched with
+#                   --include-partial-messages so the stream grows while the model generates): a session is idle when its stream has written nothing for this
+#                   many seconds and no foreground tool call is open (an open wait_for_messages or a Bash running
+#                   orchestrator-watch.sh / orchestrate.mjs counts as waiting, not working). An idle session with a
+#                   non-self inbox message above both its launch max id and its own broker cursor is ended (clean,
+#                   end_reason done-idle, not counted toward WATCHDOG_RELAUNCH_CAP) and relaunched with reason inbox.
+#                   Checked on the heartbeat beat. Default 120; 0 = off.
+#   WATCHDOG_ORCH_IDLE_END_S  orchestrator-role entries only: an idle session with no new inbox message is ended the same
+#                   way once idle this long, so it never holds a slot until MAX_SESSION_SECONDS; the next inbox
+#                   message (the service loop relays every wake as one) launches the next session. Default 900; 0 = off.
 #   ROTATE_AT_TOKENS     context size at which heartbeats carry rotation_recommended:true
 #                   (default 150000; 0 disables rotation)
 #   ROTATE_KILL_AFTER_S  a session still over ROTATE_AT_TOKENS this many seconds after crossing it is
@@ -93,6 +109,16 @@
 #                   runner/run-worker.mjs (Claude Agent SDK, API-key billing; see runner/README.md)
 #                   with the same cwd, model, MCP config file and env. Any other value: exit 2.
 #   WATCHDOG_RUNNER    path to run-worker.mjs for the sdk launcher (default: runner/ next to this script)
+#   RUNNER_USAGE_DIR   usage-ledger directory (default <repo root>/ops/usage when it exists, else no ledger).
+#   WATCHDOG_USAGE_DIR the same for the whole fleet (set in the broker .env; reaches tmux watchdogs, which
+#                   RUNNER_USAGE_DIR does not); used when RUNNER_USAGE_DIR is unset.
+#                   At session end runner/usage-ledger.mjs books one row (launcher "watchdog", cost from the
+#                   session's result event, null when missing); the sdk launcher books its own row, so
+#                   there the watchdog only reads the cost. The session-end heartbeat carries it as
+#                   cost_since_start.estimated_usd. A session with no result event (timeout, rotation
+#                   kill, crash) is booked with cost_usd null plus cost_estimated_usd, cost_estimate and
+#                   end_reason (rates calibrated from the ledger; USAGE_PRICES_FILE overrides), and its
+#                   heartbeat adds context.cost_estimated: true.
 #   WATCHDOG_VERIFY_NAMESPACES  comma list of namespaces whose results are harness-verified: after each
 #                   session, verify-result.mjs re-runs the dispatch checks[] of every new result with
 #                   body.commits in a scratch worktree at its commit and stamps the outcome on the broker
@@ -104,15 +130,39 @@
 #   WATCHDOG_GUARDRAIL_NAMESPACES  comma list of namespaces whose sessions run with the guardrail
 #                   PreToolUse hook (hooks/guardrails.mjs): denies force pushes, pushes to main/master,
 #                   reset --hard / clean -f / rm -r outside the worktree, credential reads, --no-verify,
-#                   and killing, launchctl-cycling or starting the broker on BROKER_URL's port.
+#                   killing, launchctl-cycling or starting the broker on BROKER_URL's port, and any write
+#                   (file tools or Bash) outside the worktree and tmp.
+#   WATCHDOG_GUARD_DIR  where the guardrail config, settings and deny log go, one 0700 dir per watchdog
+#                   (default: ~/.config/claude-broker/guard, which sessions can neither read nor write)
 #                   WATCHDOG_GUARDRAILS=1 turns it on for any namespace, WATCHDOG_GUARDRAILS=0 off for all.
 #                   Default: off. Denies are copied into this log after each session.
+#   WATCHDOG_ORCH_CREDENTIAL  1: set by start_worker only for an entry with "orchestrator_credential": true that its
+#                   namespace manifest declares as the orchestrator (trust namespace): the session and this
+#                   watchdog send X-Orchestrator-Token, read from WATCHDOG_ORCH_TOKEN_FILE (default
+#                   ~/.config/claude-broker/orchestrator.token, mode 600, outside the repo). Never inherited.
 #   WATCHDOG_GUARDRAILS_HOOK  path to guardrails.mjs (default: hooks/ next to this script)
 #   WATCHDOG_GUARDRAILS_EXTRA_DENY  the config entry's guardrails.extra_deny (JSON array), set by start_worker
 #   WATCHDOG_ALLOWED_TOOLS / WATCHDOG_DISALLOWED_TOOLS  the config entry's allowed_tools / disallowed_tools
 #                   (JSON arrays), set by start_worker: --allowedTools / --disallowedTools (sdk: the
 #                   runner's allowedTools / disallowedTools). With guardrails on, allowed_tools is enforced
 #                   as a strict allowlist by the hook (bypass mode makes --allowedTools pre-approve only).
+#   WATCHDOG_RELAUNCH_CAP  consecutive failed sessions (timeout, rotation kill or crash) that posted no
+#                   type:result and no handoff_notes of their own before the watchdog stops relaunching
+#                   (default 3; 0 = no cap). A watchdog fallback handoff (body.source "watchdog") is no
+#                   progress. A session that posts a result, writes its own handoff_notes or exits 0
+#                   resets the count; rate-limited and API-unreachable sessions leave it unchanged. At
+#                   the cap the watchdog posts one type:question (body.reason "relaunch-cap": worker,
+#                   task_id, count, exit_codes) to the orchestrator's inbox, then stays alive (heartbeat state
+#                   "blocked-on-question" + context.capped): no launches, no patrols, until an inbox message newer than the cap arrives
+#                   (the answer or a new task) or the watchdog is restarted (start_worker).
+#   WATCHDOG_RATE_LIMIT_CAP  consecutive rate-limited sessions before the same question is posted with
+#                   body.reason "rate-limit-cap" and the backoff history (default 6, about 25 minutes at
+#                   the default delays; 0 = never). Retries go on at WATCHDOG_RATE_LIMIT_MAX_S; one
+#                   question per streak, reset by a session that is not rate-limited.
+#   WATCHDOG_RATE_LIMIT_MAX_S  ceiling of the doubling rate-limit backoff, in seconds (default 300)
+#   WATCHDOG_ESCALATE_CHANNEL / WATCHDOG_ESCALATE_TO  where the cap question goes and its "to". Default:
+#                   the role "orchestrator" worker of schemas/manifests/<ns>.json next to this script,
+#                   else <ns>-orchestrator / "orchestrator".
 #
 # Stop: Ctrl+C (or stop_worker from the broker).
 
@@ -162,6 +212,14 @@ case "$LAUNCHER" in
   sdk) RUNNER="${WATCHDOG_RUNNER:-$(cd "$(dirname "$0")" && pwd)/runner/run-worker.mjs}" ;;
   *) echo "[watchdog:$WORKER] ERROR: WATCHDOG_LAUNCHER='$LAUNCHER' — expected cli or sdk." >&2; exit 2 ;;
 esac
+USAGE_LEDGER="$(cd "$(dirname "$0")" && pwd)/runner/usage-ledger.mjs"
+# WATCHDOG_USAGE_DIR is the fleet ledger dir from the broker .env: start_worker forwards every WATCHDOG_* to tmux
+# windows, never RUNNER_USAGE_DIR. Handed to the cli row and the sdk runner as --usage-dir (an operator's
+# RUNNER_USAGE_DIR still wins) and un-exported, so neither it nor a derived value reaches the session: a
+# session's own tests or checks that spawn a watchdog would otherwise book rows in the fleet ledger.
+_USAGE_DIR_ARGS=()
+if [[ -n "${WATCHDOG_USAGE_DIR:-}" && -z "${RUNNER_USAGE_DIR:-}" ]]; then _USAGE_DIR_ARGS=(--usage-dir "$WATCHDOG_USAGE_DIR"); fi
+export -n WATCHDOG_USAGE_DIR 2>/dev/null || true
 
 # ── Identity ──────────────────────────────────────────────────────────────────
 # Derived once and used everywhere: the session's MCP URL (/mcp?[role=&]ns=&as=), and (as WORKER_KEY,
@@ -169,7 +227,7 @@ esac
 #   ns    WATCHDOG_NAMESPACE (start_worker exports the workers-config entry's "ns"), else the
 #         --inbox-channel prefix. With neither there is nothing to derive from — error, never guess.
 #   inbox --inbox-channel, else <ns>-<worker> (orchestrators/<x>: <ns>-<x>-orch), as the original
-#         client-project watchdog did for its workers.json entries that never pass the flag.
+#         client project's original watchdog did for its workers.json entries that never pass the flag.
 #   as    WATCHDOG_AS, else the inbox minus "<ns>-" (cb-reviewer -> reviewer, cb-core -> core).
 #   role  WATCHDOG_ROLE, else orchestrator for orchestrators/* or an *-orch / *-orchestrator inbox,
 #         reviewer when the inbox or worker path names a reviewer, else worker. Sent as role= only
@@ -309,11 +367,26 @@ SESSION_MODEL=""; MODEL_REASON=""
 MCP_QUERY="ns=${NAMESPACE}&as=${WORKER_AS}"
 [[ "$ROLE_URL" -eq 1 ]] && MCP_QUERY="role=${WORKER_ROLE}&${MCP_QUERY}"
 # The name the broker knows this worker by: heartbeat/rate-limit sender, inbox cursor and ledger
-# workers=. Not opted in: the worker path basename, exactly as the client project's watchdog keys them, so
+# workers=. Not opted in: the worker path basename, exactly as the original per-project watchdog keyed them, so
 # existing cursors and dashboards carry over. Opted in: WORKER_AS, the same name the session uses.
 REGISTRY_NAME="${WORKER##*/}"
 WORKER_KEY="$REGISTRY_NAME"
 [[ "$ROLE_URL" -eq 1 ]] && WORKER_KEY="$WORKER_AS"
+# The usage ledger books sessions under WORKER_AS (record_session_cost; run-worker.mjs books identity.as);
+# heartbeats go out as WORKER_KEY. Where the two differ (not opted in, and the worker dir basename is not the
+# inbox suffix, e.g. workers/code-reviewer on cb-reviewer), every heartbeat names the ledger's worker in
+# context.ledger_worker, so the spend patrol bounds an in-flight session by that worker's last ledger row.
+LEDGER_ALIAS=""
+[[ "$WORKER_AS" != "$WORKER_KEY" ]] && LEDGER_ALIAS=$(printf ',"ledger_worker":"%s"' "$WORKER_AS")
+# Every name the ledger may know this worker by, as the get_task_ledger workers= JSON array (ledger_open,
+# session_done_idle): WORKER_KEY, WORKER_AS and the inbox suffix, deduplicated. The ledger matches a task's 'to' or
+# its inbox suffix, so asking by WORKER_KEY alone (the dir basename when not opted in: code-reviewer on cb-reviewer)
+# finds nothing, and a multi-task session would read as done after its first result.
+LEDGER_WORKERS=""
+for _n in "$WORKER_KEY" "$WORKER_AS" "${INBOX_CHANNEL#"${NAMESPACE}"-}"; do
+  [[ "$_n" =~ ^[A-Za-z0-9_.-]{1,64}$ && ",$LEDGER_WORKERS," != *",\"$_n\","* ]] && LEDGER_WORKERS="${LEDGER_WORKERS:+$LEDGER_WORKERS,}\"$_n\""
+done
+LEDGER_WORKERS="[${LEDGER_WORKERS}]"
 # Every name this worker posts as, passed as exclude_sender on the inbox and patrol checks so its own
 # messages never count as pending work (a patrol on <ns>-status would otherwise wake on its own patrol
 # status, forever). WORKER_AS is the MCP as= (the session's default sender), REGISTRY_NAME the heartbeat /
@@ -369,11 +442,39 @@ CLAUDE="${CLAUDE_BIN:-$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/
 BROKER_URL="${BROKER_URL:-http://localhost:8080}"
 BROKER_SECRET="${BROKER_SECRET:-}"
 
+# ── Orchestrator credential (entry "orchestrator_credential", lib/workers.js orchestratorCredential) ──
+# start_worker sets WATCHDOG_ORCH_CREDENTIAL=1 only for an entry its namespace manifest declares with role
+# orchestrator, in an ORCHESTRATOR_TRUST_NAMESPACES namespace (with WATCHDOG_ROLE=orchestrator, WATCHDOG_AS=<the
+# manifest name>). node reads the token from WATCHDOG_ORCH_TOKEN_FILE (default ~/.config/claude-broker/
+# orchestrator.token; absolute, outside the repo, a regular file owned by this user, mode 600) straight into this
+# watchdog's curl config (its heartbeats go out as the orchestrator) and the session's MCP config, as an
+# X-Orchestrator-Token header. Both files then live in a 0700 dir under the guard base (WATCHDOG_GUARD_DIR)
+# instead of /tmp. The token is never in argv, in this shell's variables or in any environment. A failed
+# check: the session runs without it (its writes as the orchestrator are refused) and the log says why.
+ORCH_CRED=0; _ORCH_DIR=""
+if [[ -n "${WATCHDOG_ORCH_CREDENTIAL_REFUSED:-}" ]]; then
+  ORCH_CRED_REASON="refused by start_worker: $WATCHDOG_ORCH_CREDENTIAL_REFUSED"
+elif [[ "${WATCHDOG_ORCH_CREDENTIAL:-0}" != "1" ]]; then
+  ORCH_CRED_REASON="off"
+elif [[ "$WORKER_ROLE" != "orchestrator" ]]; then
+  ORCH_CRED_REASON="refused: role is $WORKER_ROLE, not orchestrator"
+else
+  _ORCH_BASE="${WATCHDOG_GUARD_DIR:-$HOME/.config/claude-broker/guard}"
+  if mkdir -p "$_ORCH_BASE" && chmod 700 "$_ORCH_BASE" \
+     && _ORCH_DIR=$(mktemp -d "$_ORCH_BASE/${WORKER_AS//[^A-Za-z0-9_.-]/-}-orch-XXXXXX") && chmod 700 "$_ORCH_DIR"; then
+    ORCH_CRED=1; ORCH_CRED_REASON="pending"
+  else
+    _ORCH_DIR=""; ORCH_CRED_REASON="refused: cannot create a 0700 dir under $_ORCH_BASE"
+  fi
+fi
+# A mode-600 file for a config that carries a credential: in the orchestrator dir when there is one, else /tmp.
+_secret_file() { if [[ -n "$_ORCH_DIR" ]]; then : > "$_ORCH_DIR/$1" && printf '%s' "$_ORCH_DIR/$1"; else mktemp "/tmp/watchdog-$1-XXXXXX"; fi; }
+
 # The bearer token travels in a curl config file (mode 600), never on curl's argv where any
 # local user could read it from `ps`.
 _CURL_CFG=""
 if [[ -n "$BROKER_SECRET" ]]; then
-  _CURL_CFG=$(mktemp /tmp/watchdog-curl-XXXXXX); chmod 600 "$_CURL_CFG"
+  _CURL_CFG=$(_secret_file curl); chmod 600 "$_CURL_CFG"
   printf 'header = "Authorization: Bearer %s"\n' "$BROKER_SECRET" > "$_CURL_CFG"
 fi
 _curl() { if [[ -n "$_CURL_CFG" ]]; then curl -K "$_CURL_CFG" "$@"; else curl "$@"; fi; }
@@ -384,7 +485,7 @@ _curl() { if [[ -n "$_CURL_CFG" ]]; then curl -K "$_CURL_CFG" "$@"; else curl "$
 # mode-600 temp file (it carries the bearer token) and is removed on exit.
 _MCP_CFG=""; _MCP_ARGS=()
 if [[ "${WATCHDOG_MCP:-1}" == "1" ]]; then
-  _MCP_CFG=$(mktemp /tmp/watchdog-mcp-XXXXXX); chmod 600 "$_MCP_CFG"
+  _MCP_CFG=$(_secret_file mcp); chmod 600 "$_MCP_CFG"
   if [[ -n "$BROKER_SECRET" ]]; then
     printf '{"mcpServers":{"broker":{"type":"http","url":"%s/mcp?%s","headers":{"Authorization":"Bearer %s"}}}}\n' "$BROKER_URL" "$MCP_QUERY" "$BROKER_SECRET" > "$_MCP_CFG"
   else
@@ -419,6 +520,37 @@ if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
   echo "[watchdog:$WORKER] ERROR: node is required (used for JSON parsing) — not on PATH; set NODE_BIN"; exit 1
 fi
 node() { "$NODE_BIN" "$@"; }
+
+# Orchestrator credential (see above): checks the token file and adds the header to both configs.
+if [[ "$ORCH_CRED" -eq 1 ]]; then
+  _ORCH_TOP=$(git -C "$WORKER_DIR" rev-parse --show-toplevel 2>/dev/null || true)
+  if ! ORCH_CRED_REASON=$(node -e '
+    const fs = require("fs"), path = require("path");
+    const [file, curlCfg, mcpCfg, ...roots] = process.argv.slice(1);
+    const fail = (m) => { process.stdout.write("refused: " + m); process.exit(3); };
+    if (!path.isAbsolute(file)) fail(`token file ${file} is not an absolute path`);
+    let st; try { st = fs.lstatSync(file); } catch { fail(`token file ${file} not found`); }
+    if (!st.isFile()) fail(`token file ${file} is not a regular file (symlinks refused)`);
+    if (st.uid !== process.getuid()) fail(`token file ${file} is not owned by this user`);
+    if ((st.mode & 0o777) !== 0o600) fail(`token file ${file} has mode ${(st.mode & 0o777).toString(8)}, needs 600`);
+    const real = fs.realpathSync(file);
+    for (const r of roots.filter(Boolean)) {
+      let rr; try { rr = fs.realpathSync(r); } catch { continue; }
+      if (real === rr || real.startsWith(rr + path.sep)) fail(`token file ${file} is inside ${r}`);
+    }
+    const tok = fs.readFileSync(file, "utf8").trim();
+    if (!/^[\x21-\x7e]{8,}$/.test(tok) || /["\\]/.test(tok)) fail(`token file ${file} does not hold one printable token`);
+    if (curlCfg) fs.appendFileSync(curlCfg, `header = "X-Orchestrator-Token: ${tok}"\n`);
+    if (mcpCfg) {
+      const c = JSON.parse(fs.readFileSync(mcpCfg, "utf8"));
+      c.mcpServers.broker.headers = { ...(c.mcpServers.broker.headers || {}), "X-Orchestrator-Token": tok };
+      fs.writeFileSync(mcpCfg, JSON.stringify(c) + "\n");
+    }
+    process.stdout.write(`on: X-Orchestrator-Token from ${file} in the ${[curlCfg && "watchdog curl", mcpCfg && "session MCP"].filter(Boolean).join(" + ") || "no"} config`);
+  ' "${WATCHDOG_ORCH_TOKEN_FILE:-$HOME/.config/claude-broker/orchestrator.token}" "$_CURL_CFG" "$_MCP_CFG" "$REPO_ROOT" "$WORKER_DIR" "$_ORCH_TOP" 2>&1); then
+    ORCH_CRED=0
+  fi
+fi
 
 # Other MCP servers in the config (user scope and local scope from ~/.claude.json, project scope from
 # <work-dir>/.mcp.json, project wins), since --strict-mcp-config would otherwise drop them. "broker" is
@@ -478,23 +610,34 @@ done
 # Guardrails on: one config (worker, worktree root, deny log, broker port, extra_deny, allowed_tools) read by the hook
 # on both launch paths. cli gets it through a --settings file whose hooks.PreToolUse runs the hook; sdk
 # through the runner's --guardrails flag. Opted in but no hook file: refuse to run unguarded.
-_GUARD_CFG=""; _GUARD_LOG=""; _GUARD_SETTINGS=""; _GUARD_ARGS=(); GUARD_DENIES=0
+_GUARD_CFG=""; _GUARD_LOG=""; _GUARD_SETTINGS=""; _GUARD_DIR=""; _GUARD_ARGS=(); GUARD_DENIES=0
 if [[ "$GUARDRAILS" -eq 1 ]]; then
   GUARD_HOOK="${WATCHDOG_GUARDRAILS_HOOK:-$(cd "$(dirname "$0")" && pwd)/hooks/guardrails.mjs}"
   if [[ ! -f "$GUARD_HOOK" ]]; then
     echo "[watchdog:$WORKER] ERROR: guardrails $GUARDRAILS_REASON but the hook is missing: $GUARD_HOOK" >&2; exit 1
   fi
   _GUARD_ROOT=$(git -C "$WORKER_DIR" rev-parse --show-toplevel 2>/dev/null || (cd "$WORKER_DIR" && pwd))
-  _GUARD_CFG=$(mktemp /tmp/watchdog-guard-cfg-XXXXXX); _GUARD_LOG=$(mktemp /tmp/watchdog-guard-log-XXXXXX)
-  _GUARD_SETTINGS=$(mktemp /tmp/watchdog-guard-settings-XXXXXX); chmod 600 "$_GUARD_CFG" "$_GUARD_SETTINGS"
+  # Config, settings and deny log live in a 0700 dir under ~/.config/claude-broker/guard (WATCHDOG_GUARD_DIR):
+  # the hook denies sessions every read and write there, and /tmp is writable by any session. The CLI hook
+  # command carries the config inline (--cfg-b64), so nothing the session writes later changes its rules; the
+  # SDK runner reads the cfg file once at launch. The config holds no secret (worker, root, log, broker_port,
+  # extra_deny, allowed_tools): the --cfg-b64 argument is visible in ps.
+  _GUARD_BASE="${WATCHDOG_GUARD_DIR:-$HOME/.config/claude-broker/guard}"
+  if ! { mkdir -p "$_GUARD_BASE" && chmod 700 "$_GUARD_BASE" && _GUARD_DIR=$(mktemp -d "$_GUARD_BASE/${WORKER_AS//[^A-Za-z0-9_.-]/-}-XXXXXX"); }; then
+    echo "[watchdog:$WORKER] ERROR: guardrails $GUARDRAILS_REASON but the guard dir cannot be created under $_GUARD_BASE" >&2; exit 1
+  fi
+  chmod 700 "$_GUARD_DIR"
+  _GUARD_CFG="$_GUARD_DIR/config.json"; _GUARD_LOG="$_GUARD_DIR/deny.log"; _GUARD_SETTINGS="$_GUARD_DIR/settings.json"
+  : > "$_GUARD_LOG"; : > "$_GUARD_CFG"; : > "$_GUARD_SETTINGS"; chmod 600 "$_GUARD_CFG" "$_GUARD_SETTINGS" "$_GUARD_LOG"
   node -e '
     const fs = require("fs"), [cfgPath, setPath, worker, root, log, extra, allowed, nodeBin, hook, brokerUrl] = process.argv.slice(1);
     const arr = (s, label) => { if (!s) return []; try { const a = JSON.parse(s); if (Array.isArray(a)) return a; } catch {}
                                 console.error(`WARN: ${label} is not a JSON array — ignored`); return []; };
     let broker_port = 8080; try { const u = new URL(brokerUrl); broker_port = Number(u.port) || (u.protocol === "https:" ? 443 : 80); } catch {}
-    fs.writeFileSync(cfgPath, JSON.stringify({ worker, root, log, broker_port, extra_deny: arr(extra, "WATCHDOG_GUARDRAILS_EXTRA_DENY"), allowed_tools: arr(allowed, "WATCHDOG_ALLOWED_TOOLS") }) + "\n");
+    const cfg = JSON.stringify({ worker, root, log, broker_port, extra_deny: arr(extra, "WATCHDOG_GUARDRAILS_EXTRA_DENY"), allowed_tools: arr(allowed, "WATCHDOG_ALLOWED_TOOLS") });
+    fs.writeFileSync(cfgPath, cfg + "\n");
     const q = (s) => "\x27" + String(s).replace(/\x27/g, "\x27\\\x27\x27") + "\x27";
-    const command = [nodeBin, hook, cfgPath].map(q).join(" ");
+    const command = [nodeBin, hook, "--cfg-b64", Buffer.from(cfg).toString("base64")].map(q).join(" ");
     fs.writeFileSync(setPath, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command, timeout: 30 }] }] } }) + "\n");
   ' "$_GUARD_CFG" "$_GUARD_SETTINGS" "$WORKER_AS" "$_GUARD_ROOT" "$_GUARD_LOG" "${WATCHDOG_GUARDRAILS_EXTRA_DENY:-}" "$ALLOWED_JSON" "$NODE_BIN" "$GUARD_HOOK" "$BROKER_URL" 2>&1 \
     | while IFS= read -r _l; do echo "[watchdog:$WORKER] $_l"; done
@@ -546,6 +689,14 @@ fi
 _ROT_SDK_ARGS=(); [[ $_ROTATION_ON -eq 1 ]] && _ROT_SDK_ARGS=(--rotation-flag "$ROTATE_FLAG")
 _OUT_ARGS=()
 [[ "${WATCHDOG_STREAM_JSON:-1}" == "1" ]] && _OUT_ARGS=(--output-format stream-json --verbose)
+# Orchestrator idle end (orch_session_activity) reads "the stream has not grown" as idle. Without partial messages
+# nothing reaches the stream while the model thinks or writes one assistant message, so a long turn would read as idle;
+# --include-partial-messages streams every delta (type stream_event, which session_scan and the usage ledger skip).
+# The idle end needs that signal: it is on only for the cli launcher with stream-json (_ORCH_STREAM=1).
+_ORCH_STREAM=0
+if [[ "$WORKER_ROLE" == "orchestrator" && "$LAUNCHER" != "sdk" && "${WATCHDOG_STREAM_JSON:-1}" == "1" ]]; then
+  _OUT_ARGS+=(--include-partial-messages); _ORCH_STREAM=1
+fi
 
 read_cursor()          { [[ -f "$CURSOR_FILE" ]] && cat "$CURSOR_FILE" || echo "0"; }
 write_cursor()         { echo "$1" > "$CURSOR_FILE"; }
@@ -588,7 +739,7 @@ session_scan() {  # $1 = output file, $2 = "diag" to append diagnostic text
     const errText = (t) => { if (!rl && typeof t === "string" && RL.test(t)) rl = 1; };
     const status429 = (p) => { if ([p.api_error_status, p.error_status, p.status].includes(429)) rl = 1; };
     for (const l of s.split("\n")) {
-      if (!l) continue;
+      if (!l || l.startsWith("{\"type\":\"stream_event\"")) continue;   // partial-message deltas: no usage, result or error
       let p = null;
       if (l[0] === "{") { try { p = JSON.parse(l); } catch {} }
       if (!p || typeof p !== "object") { errText(l); if (diag) out.push(l); continue; }
@@ -651,11 +802,12 @@ rewind_worker_cursor() {  # $1 = last_id
 # (the session answering it is still task work and routes by its scope, never no-task), "none" when there is none either,
 # and "0 0 none" when the broker is unreachable or predates the ledger. A 4th field names the in-flight task
 # (the fallback handoff's task_id): first by state in-progress, handoff, plan-review, planning, pending, then
-# oldest dispatch_id; "-" when none.
+# oldest dispatch_id; "-" when none. A 5th field lists every task in those states as
+# <dispatch_id>:<task_id>,... ("-" when none) for the fallback handoff's files-touched pick.
 ledger_open() {
   local body
-  body=$(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_task_ledger","arguments":{"status_channel":"%s","prefix":"%s-","only_open":true,"workers":["%s"]}}}' \
-    "$STATUS_CHANNEL" "$NAMESPACE" "$WORKER_KEY")
+  body=$(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_task_ledger","arguments":{"status_channel":"%s","prefix":"%s-","only_open":true,"workers":%s}}}' \
+    "$STATUS_CHANNEL" "$NAMESPACE" "$LEDGER_WORKERS")
   _curl -sf --max-time 10 -X POST "${BROKER_URL}/mcp" -H "Content-Type: application/json" \
     -H "Accept: application/json, text/event-stream" -d "$body" 2>/dev/null | node -e '
       let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{ try {
@@ -668,8 +820,10 @@ ledger_open() {
         const scope = !route ? "none" : /^(small|medium|large)$/.test(route.scope || "") ? route.scope : "-";
         const oldest = (s) => led.tasks.filter(t => t.state === s && t.dispatch_id).reduce((a, t) => (!a || t.dispatch_id < a.dispatch_id ? t : a), null);
         const live = ["in-progress","handoff","plan-review","planning","pending"].map(oldest).find(Boolean);
-        console.log(open.length + " " + (next ? next.dispatch_id : 0) + " " + scope + " " + (live ? live.task_id : "-"));
-      } catch { console.log("0 0 none -"); } })' 2>/dev/null || echo "0 0 none -"
+        const cands = led.tasks.filter(t => ["in-progress","handoff","plan-review","planning","pending"].includes(t.state) && t.dispatch_id)
+          .map(t => t.dispatch_id + ":" + t.task_id).join(",");
+        console.log(open.length + " " + (next ? next.dispatch_id : 0) + " " + scope + " " + (live ? live.task_id : "-") + " " + (cands || "-"));
+      } catch { console.log("0 0 none - -"); } })' 2>/dev/null || echo "0 0 none - -"
 }
 
 # First crossing of ROTATE_AT_TOKENS in a session: write the flag hooks/rotation.mjs reads (atomic).
@@ -680,14 +834,42 @@ write_rotate_flag() {
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${sb:-0}" > "$ROTATE_FLAG.tmp" && mv -f "$ROTATE_FLAG.tmp" "$ROTATE_FLAG"
 }
 
-# Text of an MCP tools/call on the broker ($1 = tool, $2 = arguments JSON); empty on any failure.
+# Text of an MCP tools/call on the broker ($1 = tool, $2 = arguments JSON); empty on any failure, a tool error
+# (result.isError) included, so a caller never parses an error message as data.
 mcp_tool_text() {
   _curl -sf --max-time 10 -X POST "${BROKER_URL}/mcp" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" 2>/dev/null | node -e '
       let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{ try {
         const line = d.split("\n").find(l => l.startsWith("data:")); const rpc = JSON.parse(line ? line.slice(5) : d);
-        process.stdout.write(rpc.result.content[0].text || "");
+        if (!rpc.result.isError) process.stdout.write(rpc.result.content[0].text || "");
       } catch {} })' 2>/dev/null || true
+}
+
+# The open task whose files.write overlaps the worker repo's dirty paths most ($1 = repo root,
+# $2 = ledger_open's <dispatch_id>:<task_id>,... list). files.write comes from the dispatches on the inbox
+# (one v2 read_messages: the watchdog connects without role=, so get_message is not on its profile); an
+# entry matches a dirty path exactly or as its directory. Prints nothing when nothing is dirty, nothing
+# overlaps or the top score ties, so the caller keeps the ledger-state pick.
+handoff_pick_by_files() {
+  local root="$1" cands="$2" dirty min
+  [[ -z "$root" || -z "$cands" || "$cands" == "-" ]] && return 0
+  dirty=$(git -C "$root" status --porcelain -uall 2>/dev/null)
+  [[ -z "$dirty" ]] && return 0
+  min=$(tr ',' '\n' <<<"$cands" | cut -d: -f1 | sort -n | head -1)
+  mcp_tool_text read_messages "{\"channel\":\"${INBOX_CHANNEL}\",\"since_id\":$((min - 1)),\"filter_type\":\"task\",\"limit\":500}" | node -e '
+    let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{ try {
+      const [dirtyRaw, candsRaw] = process.argv.slice(1);
+      const dirty = dirtyRaw.split("\n").filter(Boolean).map(l => { const p = l.slice(3), i = p.indexOf(" -> ");
+        return (i >= 0 ? p.slice(i + 4) : p).replace(/^"|"$/g, ""); });
+      const norm = (w) => String(w).replace(/^\.\//, "").replace(/\/+$/, "");
+      const write = new Map();
+      for (const l of d.split("\n")) { const m = /^\[#(\d+)\] \S+ <[^>]*>: (.*)$/.exec(l); if (!m) continue;
+        try { const fw = JSON.parse(m[2]).files?.write; if (Array.isArray(fw)) write.set(Number(m[1]), fw.map(norm).filter(Boolean)); } catch {} }
+      const scored = candsRaw.split(",").map(c => { const i = c.indexOf(":"), fw = write.get(Number(c.slice(0, i))) || [];
+        return { tid: c.slice(i + 1), n: dirty.filter(p => fw.some(w => p === w || p.startsWith(w + "/"))).length }; })
+        .sort((a, b) => b.n - a.n);
+      if (scored[0]?.n > 0 && scored[1]?.n !== scored[0].n) console.log(scored[0].tid);
+    } catch {} })' "$dirty" "$cands" 2>/dev/null || true
 }
 
 # A session killed for rotation or timeout, or one that crashed leaving its worktree dirty, often dies
@@ -699,7 +881,7 @@ mcp_tool_text() {
 # watchdog fallback with the same git.head and status_short (from this or any earlier session), nothing is
 # posted, so a crash loop on a dirty worktree does not flood the status channel or keep rewinding the cursor.
 fallback_handoff() {  # $1 = kill-rotation | timeout | crash
-  local why="$1" base="${STATUS_BASE:-0}" fb root="" task posted body res prev dup
+  local why="$1" base="${STATUS_BASE:-0}" fb root="" task cands pick posted body res prev dup
   if [[ -f "$ROTATE_FLAG" ]]; then
     fb=$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).status_base||0)}catch{console.log(0)}' "$ROTATE_FLAG" 2>/dev/null)
     [[ "${fb:-0}" -gt 0 ]] && base=$fb
@@ -712,8 +894,13 @@ fallback_handoff() {  # $1 = kill-rotation | timeout | crash
         try { const p = JSON.parse(m[2]); return !!(p.body && p.body.handoff_notes); } catch { return false; } });
       console.log(hit ? 1 : 0); })' "$WORKER_KEY" "$WORKER_AS" 2>/dev/null)
   if [[ "$posted" == "1" ]]; then echo "[watchdog:$WORKER] session posted its own handoff_notes — no fallback handoff"; return 0; fi
-  read -r _ _ _ task <<<"$(ledger_open)"
+  read -r _ _ _ task cands _ <<<"$(ledger_open)"
   if [[ -z "$task" || "$task" == "-" ]]; then echo "[watchdog:$WORKER] $why with no handoff_notes, but no in-flight task in the ledger — no fallback handoff"; return 0; fi
+  pick=$(handoff_pick_by_files "$root" "$cands")
+  if [[ -n "$pick" && "$pick" != "$task" ]]; then
+    echo "[watchdog:$WORKER] $why: dirty files match $pick's files.write, not ledger pick $task — handing off $pick"
+    task=$pick
+  fi
   body=$(node -e '
     const [channel, sender, task, why, size, branch, head, status, stat] = process.argv.slice(1);
     const cap = (s, lines, bytes) => { const a = String(s || "").split("\n").filter(Boolean); const more = a.length > lines ? [`… ${a.length - lines} more`] : [];
@@ -765,12 +952,51 @@ emit_heartbeat() {
   [[ -n "${CTX_SID:-}" ]] && sid=$(printf ',"session_id":"%s"' "$CTX_SID")
   if [[ -n "$exit_code" ]]; then act=$(printf '{"state":"%s","exit_code":%s}' "$state" "$exit_code")
   else act=$(printf '{"state":"%s"}' "$state"); fi
+  local cost=""
+  [[ "$state" == "session-end" && "${SESSION_COST:-null}" != "null" ]] && cost=$(printf ',"cost_since_start":{"estimated_usd":%s}' "$SESSION_COST")
+  # context.started_at (session launch, ISO 8601 UTC) rides with every cost so the spend patrol can prorate it over
+  # the session's span when no earlier beat or prior session end bounds it (spend-patrol.mjs telemetryDeltas).
+  # In context, not top level: the strict v2 *-telemetry schemas close the top level.
+  local started=""
+  [[ -n "$cost" && -n "${SESSION_STARTED:-}" ]] && started=$(printf ',"started_at":"%s"' "$SESSION_STARTED")
+  # The session had no result event: the cost is the ledger's stream-usage estimate, not a billed figure.
+  [[ -n "$cost" && "${SESSION_COST_ESTIMATED:-false}" == "true" ]] && started="${started},\"cost_estimated\":true"
   [[ -n "$MODEL_REASON" ]] && extra=$(printf ',"model_reason":"%s"%s' "$MODEL_REASON" "$extra")
-  hb=$(printf '{"type":"heartbeat","from":"%s","ts":"%s","model":"%s"%s,"context":{"size_tokens":%s,"cache_read":%s,"cache_create":%s,"tier_threshold_pct":%s,"rotation_recommended":%s%s},"activity":%s}' \
-    "$WORKER_KEY" "$ts" "${SESSION_MODEL:-$DEFAULT_MODEL}" "$sid" "${CTX_SIZE:-0}" "${CTX_READ:-0}" "${CTX_CREATE:-0}" "$pct" "$rec" "$extra" "$act")
+  hb=$(printf '{"type":"heartbeat","from":"%s","ts":"%s","model":"%s"%s,"context":{"size_tokens":%s,"cache_read":%s,"cache_create":%s,"tier_threshold_pct":%s,"rotation_recommended":%s%s%s%s},"activity":%s%s}' \
+    "$WORKER_KEY" "$ts" "${SESSION_MODEL:-$DEFAULT_MODEL}" "$sid" "${CTX_SIZE:-0}" "${CTX_READ:-0}" "${CTX_CREATE:-0}" "$pct" "$rec" "$LEDGER_ALIAS" "$started" "$extra" "$act" "$cost")
   _curl -sf -X POST "${BROKER_URL}/messages" -H "Content-Type: application/json" \
     -d "{\"channel\":\"${TELEMETRY_CHANNEL}\",\"sender\":\"${WORKER_KEY}\",\"content\":$(printf '%s' "$hb" | json_encode)}" \
     >/dev/null 2>&1 || true
+}
+
+# Session cost from $TMPOUT (the result event's total_cost_usd): one usage-ledger row (cli launcher;
+# run-worker.mjs books its own) and SESSION_COST for the session-end heartbeat. Never fails the loop:
+# a missing cost or ledger error is a WARN line and SESSION_COST=null.
+# A session with no result event (timeout, rotation kill, crash) gets an estimate from the per-message usage
+# in its stream (usage-ledger.mjs "estimated cost"): the row books it as cost_estimated_usd with end_reason,
+# cost_usd stays null, and SESSION_COST carries it to the heartbeat with SESSION_COST_ESTIMATED=true.
+# Needs EXIT_CODE, ROTATED, DONE_IDLE and RATE_ERR of the session that just ended.
+record_session_cost() {
+  local out billed est reason nowrite=()
+  [[ "$LAUNCHER" == "sdk" ]] && nowrite=(--no-write)
+  if [[ "${ROTATED:-false}" == "true" ]]; then reason=kill-rotation
+  elif [[ "${DONE_IDLE:-false}" == "true" ]]; then reason=done-idle
+  elif [[ "${RATE_ERR:-0}" == "1" ]]; then reason=rate-limited
+  elif [[ "${EXIT_CODE:-0}" -eq 124 ]]; then reason=timeout
+  elif [[ "${EXIT_CODE:-0}" -ne 0 ]]; then reason=crash
+  else reason=no-result; fi
+  out=$("$NODE_BIN" "$USAGE_LEDGER" watchdog-row --output "$TMPOUT" --ns "$NAMESPACE" --worker "$WORKER_AS" \
+    --model "${SESSION_MODEL:-$DEFAULT_MODEL}" --exit-code "${EXIT_CODE:-0}" --started "$SESSION_STARTED" \
+    --ended "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --end-reason "$reason" --repo-root "$REPO_ROOT" \
+    ${_USAGE_DIR_ARGS[@]+"${_USAGE_DIR_ARGS[@]}"} ${nowrite[@]+"${nowrite[@]}"}) || out=""
+  # Line 1: billed cost or "null"; optional line 2: "estimated <usd>" (no result event).
+  billed=$(head -n 1 <<<"$out"); [[ "$billed" =~ ^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]] || billed=""
+  est=$(sed -n 's/^estimated \([0-9][0-9.eE+-]*\)$/\1/p' <<<"$out")
+  SESSION_COST_ESTIMATED=false
+  if [[ -n "$billed" ]]; then SESSION_COST="$billed"
+  elif [[ "$est" =~ ^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]]; then SESSION_COST="$est"; SESSION_COST_ESTIMATED=true
+  else SESSION_COST=null; fi
+  return 0
 }
 
 # Rate-limit event for the broker's /rate-limits view and dashboard panel.
@@ -784,11 +1010,137 @@ emit_rate_limit() {  # $1 = backoff seconds
     >/dev/null 2>&1 || true
 }
 
+# What the session that just ended posted on the status channel after $1 (STATUS_BASE), as WORKER_KEY or
+# WORKER_AS: "<result 0|1> <own_handoff 0|1>". own_handoff = a status with body.handoff_notes that is not a
+# watchdog fallback (body.source "watchdog"). An unreadable channel prints "0 0": the session counts as no progress.
+session_progress() {
+  mcp_tool_text read_messages "{\"channel\":\"${STATUS_CHANNEL}\",\"since_id\":${1:-0},\"limit\":500}" | node -e '
+    let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{ const who = process.argv.slice(1); let r = 0, h = 0;
+      for (const l of d.split("\n")) { const m = /^\[#\d+\] \S+ <([^>]*)>: (.*)$/.exec(l); if (!m || !who.includes(m[1])) continue;
+        let p; try { p = JSON.parse(m[2]); } catch { continue; } if (!p || typeof p !== "object") continue;
+        if (p.type === "result") r = 1;
+        if (p.type === "status" && p.body && p.body.handoff_notes && p.body.source !== "watchdog") h = 1; }
+      console.log(r + " " + h); })' "$WORKER_KEY" "$WORKER_AS" 2>/dev/null || echo "0 0"
+}
+
+# Whether the running session is finished but has not exited ($1 = STATUS_BASE, $2 = inbox max id it was
+# launched with): prints "done" only when (a) it posted a result, plan or question on the status channel after $1 as
+# WORKER_KEY/WORKER_AS, (b) get_task_ledger answers and holds no pending / planning / in-progress / handoff
+# task for any name in LEDGER_WORKERS (plan-review and blocked wait on the orchestrator, not on this session) and (c) the
+# inbox has no non-self message above $2. Anything unreadable prints "busy": never end a session on a guess.
+session_done_idle() {
+  local led inbox
+  inbox=$(check_inbox "${2:-0}")
+  [[ -n "$inbox" ]] || { echo busy; return 0; }
+  json_pending "$inbox" && { echo busy; return 0; }
+  led=$(mcp_tool_text get_task_ledger "$(printf '{"status_channel":"%s","prefix":"%s-","only_open":true,"workers":%s}' "$STATUS_CHANNEL" "$NAMESPACE" "$LEDGER_WORKERS")")
+  [[ -n "$led" ]] || { echo busy; return 0; }
+  { printf '%s\n\x1e\n' "$led"; mcp_tool_text read_messages "{\"channel\":\"${STATUS_CHANNEL}\",\"since_id\":${1:-0},\"limit\":500}"; } | node -e '
+    let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{ const who = process.argv.slice(1);
+      const i = d.indexOf("\n\x1e\n"); let led; try { led = JSON.parse(d.slice(0, i)); } catch { return console.log("busy"); }
+      if (!led || !Array.isArray(led.tasks)) return console.log("busy");
+      if (led.tasks.some(t => ["pending","planning","in-progress","handoff"].includes(t.state))) return console.log("busy");
+      let posted = false;
+      for (const l of d.slice(i + 3).split("\n")) { const m = /^\[#\d+\] \S+ <([^>]*)>: (.*)$/.exec(l); if (!m || !who.includes(m[1])) continue;
+        let p; try { p = JSON.parse(m[2]); } catch { continue; }
+        if (p && ["result","plan","question"].includes(p.type)) posted = true; }
+      console.log(posted ? "done" : "busy"); })' "$WORKER_KEY" "$WORKER_AS" 2>/dev/null || echo busy
+}
+
+# Orchestrator idle detection ($1 = the session's stream file): prints "<idle_seconds> <open 0|1>". idle_seconds =
+# time since the stream file last grew (stream-json with --include-partial-messages writes every event and every
+# delta, so a session that thinks, writes, calls a tool or gets a tool result writes; see _ORCH_STREAM). open = a foreground tool_use with no tool_result yet (a long test run, a subagent), which is work
+# even though the stream is quiet; an open wait_for_messages, or a Bash running orchestrator-watch.sh / orchestrate.mjs,
+# is the session waiting and does not count. Unreadable prints "0 1": never end a session on a guess.
+orch_session_activity() {
+  node -e '
+    const fs = require("fs"); let st, s;
+    try { st = fs.statSync(process.argv[1]); s = fs.readFileSync(process.argv[1], "utf8"); } catch { console.log("0 1"); process.exit(0); }
+    const open = new Map();
+    for (const l of s.split("\n")) {
+      if (l[0] !== "{" || l.startsWith("{\"type\":\"stream_event\"")) continue; let p; try { p = JSON.parse(l); } catch { continue; }
+      const c = p && p.message && Array.isArray(p.message.content) ? p.message.content : [];
+      for (const x of c) {
+        if (!x || typeof x !== "object") continue;
+        if (p.type === "assistant" && x.type === "tool_use" && x.id) open.set(x.id, x);
+        else if (x.type === "tool_result" && x.tool_use_id) open.delete(x.tool_use_id);
+      }
+    }
+    const waiting = (t) => /(^|__)wait_for_messages$/.test(String(t.name || "")) ||
+      (t.name === "Bash" && /orchestrator-watch\.sh|orchestrate\.mjs/.test(String((t.input || {}).command || "")));
+    const working = [...open.values()].some(t => !waiting(t));
+    console.log(Math.max(0, Math.floor((Date.now() - st.mtimeMs) / 1000)) + " " + (working ? 1 : 0));
+  ' "$1" 2>/dev/null || echo "0 1"
+}
+
+# Inbox id an orchestrator session has already seen ($1 = launch max id): the higher of $1 and the session's own
+# broker cursor on the inbox (WORKER_AS / WORKER_KEY), so a message it read itself mid-session is not "new".
+orch_seen_inbox_id() {
+  local base="${1:-0}" k c
+  for k in "$WORKER_AS" "$WORKER_KEY"; do
+    c=$(_curl -sf --max-time 5 "${BROKER_URL}/cursors?worker=${k}" 2>/dev/null | node -e '
+      let d=""; process.stdin.on("data",x=>d+=x).on("end",()=>{ try { const r = (JSON.parse(d).cursors || []).find(c => c.channel === process.argv[1]);
+        console.log(r && Number.isInteger(r.last_id) ? r.last_id : 0); } catch { console.log(0); } })' "$INBOX_CHANNEL" 2>/dev/null || echo 0)
+    [[ "$c" =~ ^[0-9]+$ && "$c" -gt "$base" ]] && base=$c
+  done
+  echo "$base"
+}
+
+# Where a cap question goes: "<channel> <to>". WATCHDOG_ESCALATE_CHANNEL / _TO win; else the manifest's
+# role "orchestrator" worker (schemas/manifests/<ns>.json next to this script); else <ns>-orchestrator.
+escalate_target() {
+  local ch="${WATCHDOG_ESCALATE_CHANNEL:-}" to="${WATCHDOG_ESCALATE_TO:-}" m
+  if [[ -z "$ch" || -z "$to" ]]; then
+    m=$(node -e 'try { const w = (JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).workers || []).find(x => x && x.role === "orchestrator");
+        if (w && /^[\w.-]+$/.test(w.inbox || "") && /^[\w.-]+$/.test(w.name || "")) console.log(w.inbox + " " + w.name); } catch {}' \
+        "$(cd "$(dirname "$0")" && pwd)/schemas/manifests/${NAMESPACE}.json" 2>/dev/null || true)
+    [[ -z "$ch" ]] && ch="${m%% *}"; [[ -z "$to" && -n "$m" ]] && to="${m#* }"
+  fi
+  echo "${ch:-${NAMESPACE}-orchestrator} ${to:-orchestrator}"
+}
+
+# Post a cap question to the orchestrator inbox ($1 = relaunch-cap | rate-limit-cap, $2 = count,
+# $3 = JSON object merged into body). The task_id is the ledger's in-flight task, else a per-day watchdog id.
+# The answer is expected on this worker's inbox, which is what lifts the capped state.
+escalate() {
+  local reason="$1" count="$2" extra="${3:-}" task ch to body res
+  [[ -z "$extra" ]] && extra='{}'
+  read -r _ _ _ task _ <<<"$(ledger_open)"
+  [[ -z "$task" || "$task" == "-" ]] && task="${NAMESPACE}-watchdog-${SAFE_NAME}-$(date -u +%Y-%m-%d)"
+  read -r ch to <<<"$(escalate_target)"
+  body=$(node -e '
+    const [channel, sender, to, task, reason, count, extra, reply, worker] = process.argv.slice(1);
+    let x = {}; try { x = JSON.parse(extra) || {}; } catch {}
+    const what = reason === "relaunch-cap"
+      ? `${count} sessions ended ${(x.end_reasons || []).join("/") || "failed"} without a result on ${task} — stopped relaunching`
+      : `${count} rate-limited sessions in a row on ${task} — still retrying every ${x.backoff_max_s}s`;
+    const content = { type: "question", task_id: task, from: sender, to,
+      subject: `${worker}: ${what}`.slice(0, 200),
+      body: { reason, worker: sender, task_id: task, count: Number(count), ...x, expected_reply_channel: reply,
+              question: reason === "relaunch-cap"
+                ? "The watchdog launches nothing for this worker until a message lands on its inbox: answer here, re-dispatch, or stop the worker."
+                : "Retries continue at the backoff ceiling. Stop the worker or switch its model if the limit will not lift.",
+              source: "watchdog" } };
+    process.stdout.write(JSON.stringify({ channel, sender, content: JSON.stringify(content) }));
+  ' "$ch" "$WORKER_KEY" "$to" "$task" "$reason" "$count" "$extra" "$INBOX_CHANNEL" "$WORKER")
+  res=$(_curl -sf --max-time 10 -X POST "${BROKER_URL}/messages" -H "Content-Type: application/json" -d "$body" 2>/dev/null || true)
+  if [[ -n "$res" ]]; then echo "[watchdog:$WORKER] $reason: question posted to $ch for $task: $res"
+  else echo "[watchdog:$WORKER] WARN: $reason question to $ch for $task could not be posted"; fi
+  return 0
+}
+
 # ── Restart delays / limits ───────────────────────────────────────────────────
 
 # WATCHDOG_DELAY_CRASH / WATCHDOG_DELAY_RATE_LIMIT exist for the tests (crash loops in seconds, not minutes).
 DELAY_IDLE=10; DELAY_NORMAL=2; DELAY_CRASH=${WATCHDOG_DELAY_CRASH:-15}
-DELAY_RATE_LIMIT=${WATCHDOG_DELAY_RATE_LIMIT:-60}; RATE_LIMIT_MAX=300
+DELAY_RATE_LIMIT=${WATCHDOG_DELAY_RATE_LIMIT:-60}; RATE_LIMIT_MAX=${WATCHDOG_RATE_LIMIT_MAX_S:-300}
+DONE_GRACE_S=${WATCHDOG_DONE_GRACE_S:-120}; [[ "$DONE_GRACE_S" =~ ^[0-9]+$ ]] || DONE_GRACE_S=120
+ORCH_IDLE_S=${WATCHDOG_ORCH_IDLE_S:-120}; [[ "$ORCH_IDLE_S" =~ ^[0-9]+$ ]] || ORCH_IDLE_S=120
+ORCH_IDLE_END_S=${WATCHDOG_ORCH_IDLE_END_S:-900}; [[ "$ORCH_IDLE_END_S" =~ ^[0-9]+$ ]] || ORCH_IDLE_END_S=900
+RELAUNCH_CAP=${WATCHDOG_RELAUNCH_CAP:-3}; RATE_LIMIT_CAP=${WATCHDOG_RATE_LIMIT_CAP:-6}
+# Streaks (see WATCHDOG_RELAUNCH_CAP): failed sessions with no progress, rate-limited sessions.
+FAIL_STREAK=0; FAIL_CODES=""; FAIL_REASONS=""; RL_STREAK=0; RL_WAITS=""; RL_ESCALATED=0
+CAPPED=0; CAPPED_AT=0; CAPPED_HB=0; CAPPED_INFO=""
 if [[ -n "$MAX_SESSION_MINUTES" ]]; then MAX_SESSION_SECONDS=$(( MAX_SESSION_MINUTES * 60 )); else MAX_SESSION_SECONDS=${MAX_SESSION_SECONDS:-2700}; fi
 MAX_CONCURRENT=${MAX_CONCURRENT:-8}
 _CONCURRENT_DIR="/tmp/watchdog-concurrent"
@@ -822,7 +1174,7 @@ _acquire_slot() {
 }
 _release_slot() { [[ -n "$_SLOT_FILE" ]] && rm -f "$_SLOT_FILE"; _SLOT_FILE=""; }
 
-_cleanup() { rm -f "$LOCK_FILE" "$_CURL_CFG" "$_MCP_CFG" "$_GUARD_CFG" "$_GUARD_LOG" "$_GUARD_SETTINGS" "$ROTATE_FLAG" "$ROTATE_FLAG.count"; _release_slot; }
+_cleanup() { rm -f "$LOCK_FILE" "$_CURL_CFG" "$_MCP_CFG" "$_GUARD_CFG" "$_GUARD_LOG" "$_GUARD_SETTINGS" "$ROTATE_FLAG" "$ROTATE_FLAG.count"; [[ -n "$_GUARD_DIR" ]] && rm -rf "$_GUARD_DIR"; [[ -n "$_ORCH_DIR" ]] && rm -rf "$_ORCH_DIR"; _release_slot; }
 trap '_cleanup; echo "[watchdog:$WORKER] stopping"; exit 0' INT TERM
 # After a session: with --once, exit instead of waiting for the next one.
 _pause() { if [[ $ONCE -eq 1 ]]; then _cleanup; echo "[watchdog:$WORKER] --once: session complete — exiting"; exit 0; fi; sleep "$1"; }
@@ -832,6 +1184,7 @@ if [[ "$_JMAX" -gt 0 ]]; then _JITTER=$(( RANDOM % _JMAX )); [[ $_JITTER -gt 0 ]
 
 echo "[watchdog:$WORKER] starting — dir: $WORKER_DIR  inbox: $INBOX_CHANNEL  max-session: $(( MAX_SESSION_SECONDS / 60 ))min"
 echo "[watchdog:$WORKER] identity: role=$WORKER_ROLE as=$WORKER_AS key=$WORKER_KEY — role= $ROLE_URL_REASON"
+[[ "$ORCH_CRED_REASON" != "off" ]] && echo "[watchdog:$WORKER] orchestrator credential: $ORCH_CRED_REASON"
 echo "[watchdog:$WORKER] model routing: $MODEL_ROUTE"
 echo "[watchdog:$WORKER] guardrails: $GUARDRAILS_REASON — MCP inherit: $MCP_INHERIT_REASON"
 [[ ${#_TOOL_ARGS[@]} -gt 0 ]] && echo "[watchdog:$WORKER] tools: ${_TOOL_ARGS[*]}"
@@ -886,12 +1239,23 @@ fi
 while true; do
   CURSOR=$(read_cursor); NOW=$(date +%s); START_REASON=""
 
+  # Capped (relaunch cap hit): launch nothing — no follow-up, no patrol, no retry of the old inbox batch —
+  # until a non-self message lands on the inbox above the id it had at the cap.
+  if [[ $CAPPED -eq 1 ]]; then
+    if json_pending "$(check_inbox "$CAPPED_AT")"; then
+      echo "[watchdog:$WORKER] new inbox work above #$CAPPED_AT — leaving the capped state, relaunch streak reset"
+      CAPPED=0; FAIL_STREAK=0; FAIL_CODES=""; FAIL_REASONS=""; FOLLOWUP_RUNS=0
+    else
+      FORCE_START=""
+      if [[ $(( NOW - CAPPED_HB )) -ge 300 ]]; then emit_heartbeat "blocked-on-question" "" "$CAPPED_INFO"; CAPPED_HB=$NOW; fi
+      sleep $DELAY_IDLE; continue
+    fi
+  fi
+
   INBOX_JSON=$(check_inbox "$CURSOR")
   json_pending "$INBOX_JSON" && START_REASON="inbox"
-  if [[ -n "$FORCE_START" ]]; then
-    [[ -z "$START_REASON" ]] && START_REASON="$FORCE_START"
-    FORCE_START=""
-  fi
+  # A forced start (follow-up / rotation) stays set until a slot is held: a busy semaphore defers it, never drops it.
+  [[ -n "$FORCE_START" && -z "$START_REASON" ]] && START_REASON="$FORCE_START"
   [[ "$START_REASON" == "inbox" ]] && FOLLOWUP_RUNS=0
 
   if [[ -z "$START_REASON" && -n "$PATROL_INTERVAL" ]]; then
@@ -904,8 +1268,9 @@ while true; do
   if [[ -z "$START_REASON" ]]; then sleep $DELAY_IDLE; continue; fi
 
   if ! _acquire_slot; then
-    echo "[watchdog:$WORKER] all $MAX_CONCURRENT slots busy — retrying in ${DELAY_IDLE}s"; sleep $DELAY_IDLE; continue
+    echo "[watchdog:$WORKER] all $MAX_CONCURRENT slots busy — retrying in ${DELAY_IDLE}s${FORCE_START:+ ($FORCE_START start kept)}"; sleep $DELAY_IDLE; continue
   fi
+  FORCE_START=""
 
   MAX_ID=$(json_max_id "$INBOX_JSON")
   # Remember where the status channel stood, so a clean exit can be checked for actual output.
@@ -923,15 +1288,18 @@ while true; do
   [[ "$START_REASON" == "patrol" ]] && LAST_PATROL_START=$NOW
 
   TMPOUT=$(mktemp /tmp/watchdog-${SAFE_NAME}-XXXXXX)
+  SESSION_STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ); SESSION_COST=null; SESSION_COST_ESTIMATED=false
   _TFLAG=$(mktemp /tmp/watchdog-${SAFE_NAME}-timeout-XXXXXX); rm -f "$_TFLAG"
   _RFLAG="${_TFLAG%-timeout-*}-rotate-${_TFLAG##*-}"; rm -f "$_RFLAG"
+  _DFLAG="${_TFLAG%-timeout-*}-done-${_TFLAG##*-}"; rm -f "$_DFLAG"
   CTX_SIZE=0; CTX_READ=0; CTX_CREATE=0; CTX_SID=""; RESULT_ERR=0; RATE_ERR=0
   rm -f "$ROTATE_FLAG" "$ROTATE_FLAG.count" "$ROTATE_FLAG.tmp"
 
   set +e
   if [[ "$LAUNCHER" == "sdk" ]]; then
   ( cd "$WORKER_DIR"; exec "$NODE_BIN" "$RUNNER" "$WORKER" --work-dir "$WORKER_DIR" --inbox-channel "$INBOX_CHANNEL" --model "$SESSION_MODEL" ${_MCP_CFG:+--mcp-config "$_MCP_CFG"} \
-      ${_SDK_TOOL_ARGS[@]+"${_SDK_TOOL_ARGS[@]}"} ${_GUARD_CFG:+--guardrails "$_GUARD_CFG"} ${_ROT_SDK_ARGS[@]+"${_ROT_SDK_ARGS[@]}"} ) > "$TMPOUT" 2>&1 &
+      ${_SDK_TOOL_ARGS[@]+"${_SDK_TOOL_ARGS[@]}"} ${_GUARD_CFG:+--guardrails "$_GUARD_CFG"} ${_ROT_SDK_ARGS[@]+"${_ROT_SDK_ARGS[@]}"} \
+      ${_USAGE_DIR_ARGS[@]+"${_USAGE_DIR_ARGS[@]}"} ) > "$TMPOUT" 2>&1 &
   else
   ( cd "$WORKER_DIR"; exec "$CLAUDE" -p "go" --dangerously-skip-permissions --model "$SESSION_MODEL" ${_TOOL_ARGS[@]+"${_TOOL_ARGS[@]}"} ${_OUT_ARGS[@]+"${_OUT_ARGS[@]}"} \
       ${_MCP_ARGS[@]+"${_MCP_ARGS[@]}"} ${_GUARD_ARGS[@]+"${_GUARD_ARGS[@]}"} ) > "$TMPOUT" 2>&1 &
@@ -940,7 +1308,14 @@ while true; do
 
   # Heartbeats carry the live context size. Over ROTATE_AT_TOKENS they recommend rotation; a session
   # that is still over it ROTATE_KILL_AFTER_S later is terminated so the next launch starts fresh.
-  ( _START=$(date +%s); _OVER_SINCE=0
+  # A session that is finished but lingers (session_done_idle) is ended DONE_GRACE_S after that was first
+  # seen, if it still holds then: _DFLAG makes it a clean exit. Patrol sessions have no task to finish.
+  _DONE_ON=0; [[ $DONE_GRACE_S -gt 0 && "$START_REASON" != "patrol" ]] && _DONE_ON=1
+  # Orchestrator entries: an idle session (orch_session_activity) is ended when a new inbox message waits, or after
+  # ORCH_IDLE_END_S idle without one. _DFLAG holds the trigger ("inbox" / "no-inbox") for the session-end heartbeat.
+  # Off without a stream that grows while the model generates (_ORCH_STREAM: WATCHDOG_STREAM_JSON=0 or the sdk launcher).
+  _ORCH_ON=0; [[ "$WORKER_ROLE" == "orchestrator" && $_ORCH_STREAM -eq 1 && ( $ORCH_IDLE_S -gt 0 || $ORCH_IDLE_END_S -gt 0 ) ]] && _ORCH_ON=1
+  ( _START=$(date +%s); _OVER_SINCE=0; _DONE_SINCE=0
     while kill -0 "$_BGPID" 2>/dev/null; do
       _NOW=$(date +%s); _EL=$(( _NOW - _START ))
       if [[ $(( _EL % HEARTBEAT_INTERVAL )) -lt 1 ]]; then
@@ -951,6 +1326,32 @@ while true; do
           if [[ $ROTATE_KILL_AFTER_S -gt 0 && $(( _NOW - _OVER_SINCE )) -ge $ROTATE_KILL_AFTER_S ]]; then
             touch "$_RFLAG"; echo "[watchdog:$WORKER] context still ${CTX_SIZE} tokens ${ROTATE_KILL_AFTER_S}s after crossing the threshold — terminating for rotation"
             kill -TERM "$_BGPID" 2>/dev/null; sleep 5; kill -KILL "$_BGPID" 2>/dev/null; break
+          fi
+        fi
+        if [[ $_DONE_ON -eq 1 ]]; then
+          if [[ "$(session_done_idle "$STATUS_BASE" "$MAX_ID")" == "done" ]]; then
+            if [[ $_DONE_SINCE -eq 0 ]]; then
+              _DONE_SINCE=$_NOW; echo "[watchdog:$WORKER] result/plan/question posted, no open task, inbox empty — ending the session in ${DONE_GRACE_S}s unless that changes"
+            elif [[ $(( _NOW - _DONE_SINCE )) -ge $DONE_GRACE_S ]]; then
+              touch "$_DFLAG"; echo "[watchdog:$WORKER] session done — result/plan/question posted, no open task, inbox empty — ended after ${DONE_GRACE_S}s grace"
+              kill -TERM "$_BGPID" 2>/dev/null; sleep 5; kill -KILL "$_BGPID" 2>/dev/null; break
+            fi
+          elif [[ $_DONE_SINCE -ne 0 ]]; then
+            _DONE_SINCE=0; echo "[watchdog:$WORKER] session picked up more work — done-idle grace cancelled"
+          fi
+        fi
+        if [[ $_ORCH_ON -eq 1 ]]; then
+          read -r _IDLE _OPEN <<<"$(orch_session_activity "$TMPOUT")"
+          if [[ "$_OPEN" == "0" && "$_IDLE" =~ ^[0-9]+$ ]]; then
+            _TRIG=""
+            if [[ $ORCH_IDLE_S -gt 0 && $_IDLE -ge $ORCH_IDLE_S ]] && json_pending "$(check_inbox "$(orch_seen_inbox_id "$MAX_ID")")"; then _TRIG=inbox
+            elif [[ $ORCH_IDLE_END_S -gt 0 && $_IDLE -ge $ORCH_IDLE_END_S ]]; then _TRIG=no-inbox; fi
+            if [[ -n "$_TRIG" ]]; then
+              echo "$_TRIG" > "$_DFLAG"
+              if [[ "$_TRIG" == "inbox" ]]; then echo "[watchdog:$WORKER] orchestrator idle ${_IDLE}s with a new inbox message — ending the session to relaunch on it"
+              else echo "[watchdog:$WORKER] orchestrator idle ${_IDLE}s, no new inbox message — ending the session (next inbox message relaunches)"; fi
+              kill -TERM "$_BGPID" 2>/dev/null; sleep 5; kill -KILL "$_BGPID" 2>/dev/null; break
+            fi
           fi
         fi
       fi
@@ -964,18 +1365,23 @@ while true; do
 
   wait "$_BGPID" 2>/dev/null; _WAIT_CODE=$?
   kill "$_TPID" 2>/dev/null; wait "$_TPID" 2>/dev/null || true
-  [[ -f "$_TFLAG" ]] && EXIT_CODE=124 || EXIT_CODE=$_WAIT_CODE
+  # A timeout or rotation kill already flagged wins over done-idle (the monitor breaks on the first kill).
+  DONE_IDLE=false; IDLE_TRIGGER=""
+  if [[ -f "$_TFLAG" ]]; then EXIT_CODE=124
+  elif [[ -f "$_DFLAG" && ! -f "$_RFLAG" ]]; then EXIT_CODE=0; DONE_IDLE=true; IDLE_TRIGGER=$(head -c 16 "$_DFLAG" 2>/dev/null | tr -cd 'a-z-')
+  else EXIT_CODE=$_WAIT_CODE; fi
   ROTATED=false; [[ -f "$_RFLAG" ]] && ROTATED=true
-  rm -f "$_TFLAG" "$_RFLAG"; _release_slot; set -e
+  rm -f "$_TFLAG" "$_RFLAG" "$_DFLAG"; _release_slot; set -e
 
   flush_guard_log
   _GUARD_HB=""; [[ "$GUARDRAILS" -eq 1 ]] && _GUARD_HB=",\"guardrail_denies\":$GUARD_DENIES"
   _SCAN=$(session_scan "$TMPOUT" diag)
   set_usage "$(head -n 1 <<<"$_SCAN")"
   _DIAG=$(tail -n +2 <<<"$_SCAN")
+  record_session_cost
   rm -f "$TMPOUT"
   RATE_LIMITED=false; NET_DOWN=false
-  [[ "$RATE_ERR" == "1" ]] && RATE_LIMITED=true
+  [[ "$RATE_ERR" == "1" && "$DONE_IDLE" == "false" ]] && RATE_LIMITED=true
   # Only a failed session counts as API-unreachable: non-zero exit (not our own timeout/rotation
   # kill), or a clean exit whose result event is an error.
   if [[ "$RATE_LIMITED" == "false" && "$ROTATED" == "false" && $EXIT_CODE -ne 124 ]] \
@@ -997,7 +1403,9 @@ while true; do
     _pause $WAIT
     continue
   fi
-  emit_heartbeat "session-end" "$EXIT_CODE" "$_GUARD_HB"
+  _END_HB=""; [[ "$DONE_IDLE" == "true" ]] && _END_HB=',"end_reason":"done-idle"'
+  [[ -n "$IDLE_TRIGGER" ]] && _END_HB="$_END_HB"',"idle_end":"'"$IDLE_TRIGGER"'"'
+  emit_heartbeat "session-end" "$EXIT_CODE" "$_GUARD_HB$_END_HB"
   verify_results "$STATUS_BASE"
   # A rate-limited session ended because of the API, not the task: the next attempt resumes the same task.
   # A rotation kill is ours, though: its fallback handoff fires whatever errors the session saw.
@@ -1007,6 +1415,42 @@ while true; do
   elif [[ $EXIT_CODE -eq 124 ]]; then fallback_handoff timeout
   elif [[ $EXIT_CODE -ne 0 ]]; then fallback_handoff crash; fi
   rm -f "$ROTATE_FLAG" "$ROTATE_FLAG.count"
+
+  # Relaunch / rate-limit streaks (WATCHDOG_RELAUNCH_CAP, WATCHDOG_RATE_LIMIT_CAP).
+  S_RESULT=0; S_HANDOFF=0; _END=""
+  if [[ "$ROTATED" == "true" ]]; then _END=kill-rotation
+  elif [[ "$RATE_LIMITED" == "false" && $EXIT_CODE -eq 124 ]]; then _END=timeout
+  elif [[ "$RATE_LIMITED" == "false" && $EXIT_CODE -ne 0 ]]; then _END=crash; fi
+  if [[ -n "$_END" || "$RATE_LIMITED" == "true" ]]; then read -r S_RESULT S_HANDOFF <<<"$(session_progress "$STATUS_BASE")"; fi
+  if [[ "$RATE_LIMITED" == "true" ]]; then
+    RL_STREAK=$((RL_STREAK + 1))
+  else
+    RL_STREAK=0; RL_WAITS=""; RL_ESCALATED=0
+  fi
+  if [[ "${S_RESULT:-0}" == "1" || "${S_HANDOFF:-0}" == "1" ]] || { [[ "$RATE_LIMITED" == "false" && -z "$_END" ]]; }; then
+    [[ $FAIL_STREAK -gt 0 ]] && echo "[watchdog:$WORKER] session made progress — relaunch streak ($FAIL_STREAK) reset"
+    FAIL_STREAK=0; FAIL_CODES=""; FAIL_REASONS=""
+  elif [[ -n "$_END" ]]; then
+    FAIL_STREAK=$((FAIL_STREAK + 1))
+    FAIL_CODES="${FAIL_CODES:+$FAIL_CODES,}$EXIT_CODE"; FAIL_REASONS="${FAIL_REASONS:+$FAIL_REASONS,}$_END"
+    echo "[watchdog:$WORKER] $_END with no result and no handoff_notes of its own — relaunch streak $FAIL_STREAK/$RELAUNCH_CAP"
+    if [[ $RELAUNCH_CAP -gt 0 && $FAIL_STREAK -ge $RELAUNCH_CAP ]]; then
+      _X=$(printf '{"exit_codes":[%s],"end_reasons":["%s"],"cap":%s,"env":"WATCHDOG_RELAUNCH_CAP"}' "$FAIL_CODES" "${FAIL_REASONS//,/\",\"}" "$RELAUNCH_CAP")
+      escalate relaunch-cap "$FAIL_STREAK" "$_X"
+      CAPPED=1; CAPPED_AT=$(json_max_id "$(check_channel "$INBOX_CHANNEL" 0)"); CAPPED_HB=$(date +%s)
+      # An unreadable inbox reads as 0, which would lift the cap on the old batch: never below this session's max.
+      [[ "$CAPPED_AT" -lt "${MAX_ID:-0}" ]] && CAPPED_AT=$MAX_ID
+      CAPPED_INFO=$(printf ',"capped":{"reason":"relaunch-cap","count":%s,"exit_codes":[%s],"since_inbox_id":%s}' "$FAIL_STREAK" "$FAIL_CODES" "$CAPPED_AT")
+      emit_heartbeat "blocked-on-question" "" "$CAPPED_INFO"
+      case "$_END" in
+        timeout) _L="session timeout" ;; kill-rotation) _L="rotated at ${CTX_SIZE} tokens" ;; *) _L="non-zero exit ($EXIT_CODE)" ;;
+      esac
+      echo "[watchdog:$WORKER] $_L — relaunch cap reached ($FAIL_STREAK in a row: $FAIL_REASONS) — capped: no launches until inbox work above #$CAPPED_AT"
+      rewind_broker_cursor "$CURSOR"; FORCE_START=""
+      _pause $DELAY_IDLE
+      continue
+    fi
+  fi
 
   if [[ "$ROTATED" == "true" ]]; then
     # Killed for context size. The fresh session resumes from the handoff status if the old one got
@@ -1020,7 +1464,8 @@ while true; do
     # "nothing to do" also exits 0. For inbox-triggered runs, advance the cursor only if the
     # session posted something to the status channel; otherwise keep it and retry, giving up
     # after NO_OUTPUT_MAX silent runs so one bad message cannot pin the worker in a loop.
-    if [[ "$START_REASON" != "inbox" ]] || json_pending "$(check_channel "$STATUS_CHANNEL" "$STATUS_BASE")"; then
+    # An orchestrator ended idle took its batch (it went idle after it): no retry of the same batch.
+    if [[ "$START_REASON" != "inbox" || -n "$IDLE_TRIGGER" ]] || json_pending "$(check_channel "$STATUS_CHANNEL" "$STATUS_BASE")"; then
       [[ "$MAX_ID" -gt "$CURSOR" ]] && write_cursor "$MAX_ID"
       NO_OUTPUT_RUNS=0
       if [[ -n "$PATROL_INTERVAL" ]]; then
@@ -1037,7 +1482,7 @@ while true; do
       elif [[ "$OPEN_N" -gt 0 ]]; then
         echo "[watchdog:$WORKER] clean exit — cursor=$(read_cursor); WARN: $OPEN_N open task(s) after $FOLLOWUP_MAX follow-up launches without progress — idling until new inbox work"
       else
-        echo "[watchdog:$WORKER] clean exit — cursor=$(read_cursor), restarting in ${DELAY_NORMAL}s"
+        echo "[watchdog:$WORKER] clean exit$([[ "$DONE_IDLE" == "true" ]] && echo " (done-idle${IDLE_TRIGGER:+, orchestrator idle: $IDLE_TRIGGER})") — cursor=$(read_cursor), restarting in ${DELAY_NORMAL}s"
       fi
       RATE_LIMIT_BACKOFF=$DELAY_RATE_LIMIT; _pause $DELAY_NORMAL
     else
@@ -1057,6 +1502,11 @@ while true; do
     echo "[watchdog:$WORKER] RATE LIMITED — backing off ${WAIT}s"
     echo "[watchdog:$WORKER] next retry at $(date -u -v+${WAIT}S +%H:%M:%SZ 2>/dev/null || date -u -d "+${WAIT} seconds" +%H:%M:%SZ 2>/dev/null || echo unknown)"
     emit_rate_limit "$WAIT"
+    RL_WAITS="${RL_WAITS:+$RL_WAITS,}$WAIT"
+    if [[ $RATE_LIMIT_CAP -gt 0 && $RL_STREAK -ge $RATE_LIMIT_CAP && $RL_ESCALATED -eq 0 ]]; then
+      escalate rate-limit-cap "$RL_STREAK" "$(printf '{"backoff_s":[%s],"backoff_max_s":%s,"cap":%s,"env":"WATCHDOG_RATE_LIMIT_CAP"}' "$RL_WAITS" "$RATE_LIMIT_MAX" "$RATE_LIMIT_CAP")"
+      RL_ESCALATED=1
+    fi
     _keep_forced_start
     _pause $WAIT
     RATE_LIMIT_BACKOFF=$(( RATE_LIMIT_BACKOFF * 2 )); [[ $RATE_LIMIT_BACKOFF -gt $RATE_LIMIT_MAX ]] && RATE_LIMIT_BACKOFF=$RATE_LIMIT_MAX

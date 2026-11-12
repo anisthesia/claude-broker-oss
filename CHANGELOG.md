@@ -5,7 +5,56 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [2.3.0] — 2026-11-13
+
+### Security
+- **Broker binds to `127.0.0.1` by default** (new `HOST` option); set `HOST=0.0.0.0` to listen on
+  every interface as before.
+- **Sender binding.** Writes are bound to the connection identity (`?as=`); `PRUNE_EXEMPT` channels
+  are protected from `upsert_heartbeat` and foreign `delete_message`. `PUT /cursors` clamps the value,
+  and `force: true` can no longer move another consumer's cursor arbitrarily.
+- **Guardrail hooks** confine writes to the worker's worktree, make the hook config tamper-proof and
+  close git (`GIT_DIR`, `hooksPath`, `update-ref`), script, kill/tmux/launchctl and secret-path
+  bypass forms. Per-entry opt-out: `guardrails.enabled=false`.
+- **Dashboard** escapes every stored value; null-content rows no longer 500 `/dashboard`, `/cost`
+  or `/rate-limits`.
+
 ### Added
+- **Manifest format v2**: channel groups, `extends`, `envelope_required`, `$role` tokens in
+  `enums.from/to` (unknown tokens rejected; duplicate channels/workers in a derived manifest rejected).
+- **Headless orchestrators**: the watchdog gives an orchestrator entry `role=orchestrator`, the manifest
+  orchestrator name and the orchestrator credential, and ends an idle orchestrator session when its
+  inbox gets a new message.
+- **Orchestration loop** (`runner/orchestrate.mjs`) runs standalone as a service
+  (`runner/orchestrator-service.sh`), notifies the human when a question is addressed to them,
+  retries transient MCP errors and never restarts a worker stopped on purpose.
+- **Interactive orchestrator tooling**: `runner/orchestrator-watch.sh` (decision-only background
+  watcher) and `hooks/orchestrator-rotation.mjs` + `hooks/install-orchestrator-hooks.mjs` (hand-off
+  signal at 150k tokens of context).
+- **Verifier**: optional per-namespace setup step (provisioned worktree), trusts the namespace's real
+  orchestrator, classifies environment failures as `ENV`, allows re-verification (`--result-id`).
+- `delete_namespace` admin tool and `DELETE /namespaces/:ns` (dry run by default).
+- `get_task_ledger` rows carry the latest result's `body.brain` block; `list_workers` returns
+  same-model routing warnings; heartbeats carry `context.started_at` so the spend patrol can prorate.
+
+### Fixed
+- **Watchdog**: books cost for sessions killed by timeout, rotation or crash (estimated, flagged
+  `cost_estimated`) instead of $0; caps consecutive timeout/crash relaunches and rate-limit retries;
+  ends a session once its result is posted; done-idle and orchestrator idle-end never end a working
+  session.
+- **Ledger and questions**: honour re-dispatch, survive non-JSON rows, match `task_id` exactly.
+- Filtered reads advance the cursor (`wait_for_messages(filter_type)` no longer returns the same row
+  forever).
+- `post_gated_message` releases only on a PASS result, not FAIL or SKIP.
+- Plan gate: no exemption for tasks dispatched before the first plan; untrusted dispatches no longer
+  shape the ledger.
+- Orchestration loop: a stale-lock takeover can no longer let two loops hold the namespace lock.
+- Verifications whose result was purged are deleted with it.
+- `run-tests.js` runs the suites it used to skip and scrubs orchestrator-trust env.
+
+### Added earlier (unreleased since 2.2.1)
 - **Durable-channel guards.** `purge_channel(force=true)` on a `PRUNE_EXEMPT` channel now also
   requires `admin_token` equal to a new `ADMIN_SECRET` env (unset → force-purge of exempt channels
   is disabled); `delete_message` on an exempt channel requires `sender=` matching the message's
@@ -43,6 +92,13 @@ All notable changes to this project are documented here. This project adheres to
   fresh session's turn-start ritual now checks `read_last` on the status channel for those notes
   before starting the inbox task and resumes from them. Before, the notes were written but nothing
   read them, so a rotated task restarted from scratch.
+
+### Known issue
+
+- **Intermittent `ECONNRESET` on HTTP clients.** The broker keeps Node's default 5 s HTTP
+  `keepAliveTimeout`; a client that reuses an idle pooled socket just as the broker closes it gets
+  `ECONNRESET` (`fetch failed`). The request never reached the broker, so a retry is safe. Under
+  load it can fail one check in `test-verified-checks.js`. Fixed in 2.3.1 (longer server keep-alive).
 
 ## [2.2.1] — 2026-09-16
 

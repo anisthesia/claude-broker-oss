@@ -14,11 +14,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { spawn, spawnSync } from "child_process";
 import { mkdtempSync, writeFileSync, chmodSync, existsSync, readFileSync, mkdirSync, rmSync } from "fs";
+import Database from "better-sqlite3";
 import { startScratchBroker } from "./test-lib-broker.js";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
-import "dotenv/config";
+import "./test-lib/hermetic.js";
 
 const ROOT   = dirname(fileURLToPath(import.meta.url));
 const TAG    = Date.now().toString(36);
@@ -73,7 +74,7 @@ let broker, brokerOut = "", PORT, BASE, MCP;
 async function startBroker(env = {}) {
   brokerOut = "";
   const h = await startScratchBroker({ root: ROOT, onData: d => { brokerOut += d; }, env: (port) => {
-    const e = { ...process.env, PORT: String(port), DB_PATH: join(dir, "broker.db"), SHARED_SECRET: SECRET, ADMIN_SECRET: ADMIN,
+    const e = { ...process.env, DOTENV_CONFIG_PATH: "/dev/null", PORT: String(port), DB_PATH: join(dir, "broker.db"), SHARED_SECRET: SECRET, ADMIN_SECRET: ADMIN,
       WATCHDOG_BIN: stub, WORKERS_CONFIG: workersConfig, WORKERS_LOG_DIR: join(dir, "logs"), WORKERS_TMUX_SESSION: "", TMUX_BIN: "",
       PRUNE_EXEMPT: "", ...env };
     // Nothing from the session that runs this suite may steer the identity under test.
@@ -98,7 +99,17 @@ async function api(method, path, body) {
   return { status: r.status, json };
 }
 const adopt = (ns, body = {}) => api("POST", `/namespaces/${ns}/adopt`, body);
-const setCursor = (worker, channel, last_id) => api("PUT", "/cursors", { worker, channel, last_id, force: true });
+// Seeds (or overwrites) a cursor row directly in the scratch DB. PUT /cursors can no longer do this: it clamps
+// last_id to the channel's highest message id and force:true never moves an existing cursor forward
+// (core d285282), and this suite tests adoption's cursor copy, not PUT behaviour (test-cursors.js does).
+const setCursor = async (worker, channel, last_id) => {
+  const db = new Database(join(dir, "broker.db"));
+  try {
+    db.pragma("busy_timeout = 5000");
+    db.prepare("INSERT INTO cursors (consumer, channel, last_id, updated_at) VALUES (?, ?, ?, ?) " +
+      "ON CONFLICT(consumer, channel) DO UPDATE SET last_id = excluded.last_id, updated_at = excluded.updated_at").run(worker, channel, last_id, Date.now());
+  } finally { db.close(); }
+};
 async function cursors(worker) {
   const r = await api("GET", `/cursors?worker=${encodeURIComponent(worker)}`);
   return Object.fromEntries((r.json?.cursors || []).map(c => [c.channel, c.last_id]));

@@ -388,3 +388,26 @@ BROKER_SECRET=<secret from .env> WATCHDOG_NAMESPACE=cb \
 
 Tests need Node 20 (`better-sqlite3` is built for ABI 115); workers run them on a throwaway
 broker (own `PORT`/`DB_PATH`), never the launchd broker on 8080.
+
+## Waiting for workers
+
+Interactive sessions only — a session the watchdog started (first message `go`) keeps its own flow.
+Every wake-up re-sends your whole context, so never wait inside the session: no `Monitor` streams, no
+`wait_for_messages` loops, no `sleep`. After dispatching, arm the watcher once with Bash
+`run_in_background: true`:
+
+    /path/to/claude-broker/runner/orchestrator-watch.sh cb
+
+It exits only when a decision is yours: an open question, a plan awaiting `decide_plan`, a FAIL/BLOCK
+result, a sprint-close review verdict (merge approval), a worker that keeps stopping, a sprint ready for
+review, or a worker gone idle (every task it was given has a result while others still run — hand it the
+next one). A routine PASS never wakes you, and the watcher restarts a stopped worker that has open tasks.
+Its output is the wake line(s), also posted as a note on `cb-orchestrator`; act on them, then re-arm.
+Where this file says to `wait_for_messages` for a result (e.g. the reviewer's), arm the watcher instead:
+the reviewer going idle wakes you. Leave browser QA and code reading to a worker or the reviewer.
+
+## Context rotation
+
+A hook measures your context after every tool call. At 150k tokens it says `ROTATE NOW`: finish the step,
+post the `orchestrator handoff` note it describes on `cb-orchestrator`, then ask the user to run
+`/clear`. The fresh session receives the handoff at start and resumes from it with `get_task_ledger`.
