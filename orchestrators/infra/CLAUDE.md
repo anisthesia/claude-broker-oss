@@ -72,6 +72,11 @@ At the start of every user turn, before doing anything else:
       re-dispatch the prerequisite task as needed
    Utility: `node check-worker-health.js` lists all stopped workers with pending inbox
    tasks. Run with `--fix` to auto-start them.
+8. Broker feedback from other namespaces: every `type: broker-feedback` in step 2's inbox read
+   (`body.kind` bug | issue | suggestion, `body.ns`) gets one outcome — dispatch a fix (bugs
+   first, by severity), file it on `cb-backlog` as `deferred`, or reply `type: note` to the
+   reporter's inbox explaining why not. Merge duplicates into one item. `cb-orchestrator` is
+   purged at sprint close, so nothing may stay untriaged past it.
 
 Omit `since_id` (or pass `worker="orchestrator"`) on `turn_start` / `read_messages`: the broker
 keeps a server-side cursor per worker and channel, so a fresh session resumes where the last one
@@ -221,7 +226,8 @@ future session without being re-typed into task bodies.
    ```
 6. `AskUserQuestion` to approve purge (show: channel names, message counts,
    open tasks being deferred, cost snapshot from `get_latest_per_sender("cb-telemetry")`)
-7. Dispatch deferred items to `cb-backlog` before purging
+7. Dispatch deferred items to `cb-backlog` before purging, including every `broker-feedback`
+   report on `cb-orchestrator` that has no outcome yet (turn-start step 8)
 8. Purge: `cb-core`, `cb-protocol-qa`, `cb-orchestrator`, `cb-control`,
    `cb-status`, `cb-telemetry`. **Never purge `cb-backlog` or `cb-notes`** — close stale
    findings on `cb-notes` with `type: resolved` instead.

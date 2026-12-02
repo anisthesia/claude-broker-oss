@@ -1163,9 +1163,11 @@ async function run() {
     assert(lines1.length === 3,
       `purge older_than_ms: 3 messages still present after no-op prune (got ${lines1.length})`);
 
-    // Wait 120ms; then prune messages older than 60ms — all 3 qualify
-    await new Promise(r => setTimeout(r, 120));
-    const r2 = await call(a, "purge_channel", { channel: pCh, older_than_ms: 60 });
+    // Wait 2.5s; then prune messages older than 2s — all 3 qualify. Only the old side matters here: age >= 2500 ms
+    // > 2000 ms cutoff holds by construction (time only moves forward), so there is no upper-bound timing to flake on a
+    // loaded host (was 120 ms / 60 ms, same approach as 189f135).
+    await new Promise(r => setTimeout(r, 2500));
+    const r2 = await call(a, "purge_channel", { channel: pCh, older_than_ms: 2000 });
     assert(r2.includes("Pruned 3"),
       `purge older_than_ms: 3 old messages pruned (got: ${r2})`);
 

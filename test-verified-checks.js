@@ -59,6 +59,9 @@
 //   - scratch reaping: after a pass, a fail and a timeout, no process whose argv names the scratch path survives,
 //     even one a check started in its own process group; a process outside the scratch path is left alone; a verifier
 //     SIGTERMed mid-check kills the check group and its strays and removes the scratch checkout on its way out
+//   - env_reason round-trip (section 22): every env_reason verify-result.mjs emits (scanned from its source) is accepted by
+//     POST /verifications; postVerification against a broker lacking one re-posts it once as unprovisioned (tail names it,
+//     ≤2000 chars, one WARN), rethrows an unrelated 400; dx root turbo output with cached sibling counts → ENV db-unreachable
 
 import { spawn, spawnSync } from "child_process";
 import { mkdtempSync, writeFileSync, chmodSync, existsSync, readFileSync, rmSync, realpathSync, symlinkSync, mkdirSync } from "fs";
@@ -150,8 +153,10 @@ async function rest(method, path, body, headers = H) {
 }
 const send = async (channel, sender, obj) => (await rest("POST", "/messages", { channel, sender, content: obj }, sender === "orchestrator" && isTrustCh(channel) ? { ...H, "X-Orchestrator-Token": ORCH_TOKEN } : H)).body.id;
 async function ledger() {
-  const r = await fetch(`${BASE}/mcp`, { method: "POST", headers: { ...H, accept: "application/json, text/event-stream" },
+  // Same single ECONNRESET retry as rest(); get_task_ledger is read-only, so resending is safe.
+  const go = () => fetch(`${BASE}/mcp`, { method: "POST", headers: { ...H, accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_task_ledger", arguments: { status_channel: STATUS } } }) });
+  const r = await go().catch(e => { if (e?.cause?.code === "ECONNRESET") return go(); throw e; });
   const t = await r.text();
   const line = t.split("\n").find(l => l.startsWith("data:"));
   const rpc = JSON.parse(line ? line.slice(5) : t);
@@ -377,6 +382,19 @@ exit 0
   c = await tailOf(id);
   expect(r.code === 0 && c?.status === "PASS" && /\(VERIFY_NODE_BIN\)/.test(c.tail), "VERIFY_NODE_BIN: the check runs under that node", c || r.err.slice(-800));
 
+  // cb-2026-11-19-verifier-pnpm-path: the package manager installed beside VERIFY_NODE_BIN (nvm puts pnpm/npm/corepack
+  // in node's bin dir) resolves for a check even when the verifier's own PATH lacks that dir (a launchd PATH without nvm).
+  const pnpmBeside = join(dirname(n98), "pnpm");
+  writeFileSync(pnpmBeside, `#!/usr/bin/env bash\necho "pnpm-beside-node $*"\n`);
+  chmodSync(pnpmBeside, 0o755);
+  id = T("node-env-pnpm");
+  await send(INBOX, "orchestrator", task(id, [{ name: "typecheck", run: `test "$(command -v pnpm)" = "${pnpmBeside}" && pnpm typecheck` }]));
+  await send(STATUS, "core", result(id, SHA_OK));
+  r = verifier([], { VERIFY_NODE_BIN: n98, PATH: (process.env.PATH || "").split(":").filter(p => p !== dirname(n98)).join(":") });
+  c = await tailOf(id);
+  expect(r.code === 0 && c?.status === "PASS" && /pnpm-beside-node typecheck/.test(c.tail), "VERIFY_NODE_BIN: pnpm in that node's bin dir is on the checks' PATH and resolves", c || r.err.slice(-800));
+  rmSync(pnpmBeside, { force: true });
+
   // The verifier's own settings never reach a check (a check that runs this verifier would inherit VERIFY_NODE_BIN
   // and skip its probe): the chosen node arrives only as the head of PATH; VERIFY_RUN is the one marker set.
   id = T("node-env-strip");
@@ -471,6 +489,29 @@ module.exports = class { close() {} };\n`);
   r = verifier(["--result-id", "abc"]);
   expect(r.code === 1 && /usage/.test(r.err), "--result-id must be a positive integer", r.err.slice(-300));
 
+  // checks[].expect: GET /verifications/pending passes 'fail' / 'pass' through to the verifier and drops anything
+  // else, so a dispatched expect:'fail' red run is graded SKIP (not harness-failed) and an invalid value stays strict.
+  console.log("\n8b. checks[].expect reaches the verifier");
+  await send(INBOX, "orchestrator", task(T("expect"), [
+    { name: "red", run: "echo red-spec >&2; exit 1", pass_condition: "all pass", expect: "fail" },
+    { name: "green", run: "true", pass_condition: "exit 0", expect: "pass" },
+    { name: "bogus", run: "exit 1", pass_condition: "all pass", expect: "FAIL" },
+    { name: "notstr", run: "true", expect: true },
+  ]));
+  const rExp = await send(STATUS, "core", result(T("expect"), SHA_OK));
+  const pExp = (await rest("GET", `/verifications/pending?status_channel=${STATUS}&result_id=${rExp}`)).body;
+  const ce = Object.fromEntries((pExp?.candidates?.[0]?.checks || []).map(c => [c.name, c]));
+  expect(ce.red?.expect === "fail" && ce.green?.expect === "pass", "GET /verifications/pending: checks[].expect 'fail' and 'pass' are passed through", pExp);
+  expect(ce.bogus && !("expect" in ce.bogus) && ce.notstr && !("expect" in ce.notstr), "GET /verifications/pending: any other expect value is dropped", pExp);
+  r = verifier(["--result-id", String(rExp)]);
+  expect(r.code === 0 && r.json?.verified?.length === 1 && r.json.verified[0].result_id === rExp, "verifier verifies the expect result", r.err.slice(-600));
+  const vExp = (await vs(T("expect")))[0];
+  const ve = Object.fromEntries((vExp?.checks || []).map(c => [c.name, c]));
+  expect(ve.red?.status === "SKIP" && /expect: fail/.test(ve.red.skip_reason || ""), "a dispatched expect:'fail' red run is graded SKIP 'unverifiable', not FAIL", ve.red);
+  expect(ve.green?.status === "PASS" && ve.notstr?.status === "PASS", "expect:'pass' and a dropped non-string expect leave a green run PASS", vExp);
+  expect(ve.bogus?.status === "FAIL", "an invalid expect ('FAIL') is dropped, so its red run stays FAIL", ve.bogus);
+  expect(vExp?.verified === false, "verdict: the strict FAIL counts, the SKIP does not soften it", vExp);
+
   // ── orchestrator credential ───────────────────────────────────────────────
   console.log("\n9. orchestrator credential (trust namespace)");
   const TS = (s) => `${NST}-${s}`, ST2 = TS("status"), IN2 = TS("core");
@@ -545,42 +586,52 @@ module.exports = class { close() {} };\n`);
   expect(!m.isError, "a worker posting under its own name in the trust namespace is unchanged", m.text);
 
   // ── no-commit results ─────────────────────────────────────────────────────
-  console.log("\n10. results with commits:[] are verified at the worker branch HEAD");
+  console.log("\n10. results with commits:[] are verified at the body's tested sha (or ENV tested-ref-unknown)");
   g("branch", "worker/core", SHA_OK);
   await send(INBOX, "orchestrator", task(T("nocommit"), [{ name: "test", run: "test -f ok.txt" }]));
-  const rNo = await send(STATUS, "core", { ...result(T("nocommit"), SHA_OK), body: { commits: [], no_commit_reason: "docs only" } });
+  const rNo = await send(STATUS, "core", { ...result(T("nocommit"), SHA_OK), body: { commits: [], no_commit_reason: "docs only", sha_tested: SHA_OK } });
   r = verifier(["--result-id", String(rNo)]);
   const vNo = (await vs(T("nocommit")))[0];
-  expect(r.code === 0 && vNo?.verified === true && vNo.sha === SHA_OK, "commits:[] + checks: verified, at worker/core HEAD (sha recorded)", { code: r.code, err: r.err.slice(-400), vNo });
-  expect(/no commits in the result — verifying worker\/core HEAD/.test(r.err), "the verifier logs which branch HEAD it used", r.err.slice(-400));
+  expect(r.code === 0 && vNo?.verified === true && vNo.sha === SHA_OK, "commits:[] + tested_sha: verified, at that sha (recorded)", { code: r.code, err: r.err.slice(-400), vNo });
+  expect(/no commits in the result — verifying.*tested sha/.test(r.err), "the verifier logs that it used the tested sha", r.err.slice(-400));
   await send(INBOX, "orchestrator", task(T("nocommit-fail"), [{ name: "test", run: `touch ${marks}/nocommit-fail` }]));
   const rNoF = await send(STATUS, "core", { ...result(T("nocommit-fail"), SHA_OK), summary: "FAIL — could not", body: {} });
   const pendF = await rest("GET", `/verifications/pending?status_channel=${STATUS}&result_id=${rNoF}`);
   expect(pendF.status === 404 && !existsSync(join(marks, "nocommit-fail")), "a FAIL without commits is not a verifier candidate", pendF);
-  // A no-commit worker with no worker/<sender> branch at all (retro, judge) verifies at the repo HEAD, commit check SKIP.
+  // A no-commit worker with no worker/<sender> branch at all (retro, judge) verifies at the tested sha if provided, else ENV tested-ref-unknown.
   const HEAD_NOW = g("rev-parse", "HEAD").stdout.trim();
   expect(g("rev-parse", "--verify", "-q", "worker/retro").status !== 0, "fixture: no worker/retro branch");
   await send(INBOX, "orchestrator", task(T("nocommit-nobranch"), [{ name: "test", run: "test -f ok.txt" }]));
-  const rNb = await send(STATUS, "retro", { ...result(T("nocommit-nobranch"), SHA_OK), from: "retro", body: { commits: [], no_commit_reason: "the retro never commits" } });
+  const rNb = await send(STATUS, "retro", { ...result(T("nocommit-nobranch"), SHA_OK), from: "retro", body: { commits: [], no_commit_reason: "the retro never commits", sha_tested: HEAD_NOW } });
   r = verifier(["--result-id", String(rNb)], {}, "retro");
   const vNb = (await vs(T("nocommit-nobranch")))[0];
-  expect(r.code === 0 && vNb?.verified === true && vNb.sha === HEAD_NOW && !vNb.checks.some(c => c.status === "FAIL"),
-    "commits:[] from a sender with no worker/<sender> branch: verified at the repo HEAD, no FAIL commit", { code: r.code, err: r.err.slice(-400), vNb });
-  expect(vNb?.checks[0].name === "commit" && vNb.checks[0].status === "SKIP" && /no-commit worker, no worker\/retro branch/.test(vNb.checks[0].skip_reason ?? "")
-    && vNb.checks.filter(c => c.status === "SKIP").length === 1 && /no worker\/retro — verifying the repo HEAD/.test(r.err),
-    "the skipped commit check is one SKIP row with its skip_reason (+ verifier log)", { checks: vNb?.checks, err: r.err.slice(-400) });
-  expect(vNb?.checks.slice(1).every(c => c.status === "PASS" && !/commit: SKIP/.test(c.tail ?? "")), "the dispatch checks' tails no longer carry the SKIP note", vNb?.checks);
-  expect(JSON.stringify(row(await ledger(), T("nocommit-nobranch"))?.verification_skipped) === JSON.stringify(["commit"]),
-    "ledger: verified true with verification_skipped naming the SKIP row", row(await ledger(), T("nocommit-nobranch")));
-  // The same no-commit result from a sender whose branch exists still verifies at that branch's HEAD, not the repo HEAD.
+  expect(r.code === 0 && vNb?.verified === true && vNb.sha === HEAD_NOW && vNb.checks.every(c => c.status === "PASS"),
+    "commits:[] with tested_sha (reachable): verified at that sha, all dispatch checks pass", { code: r.code, err: r.err.slice(-400), vNb });
+  // The same no-commit result with a tested_sha verifies at that sha.
   g("branch", "worker/judge2", SHA_BASE);
   await send(INBOX, "orchestrator", task(T("nocommit-branch"), [{ name: "test", run: "test -f ok.txt" }]));
-  const rBr = await send(STATUS, "judge2", { ...result(T("nocommit-branch"), SHA_OK), from: "judge2", body: { commits: [], no_commit_reason: "check only" } });
+  const rBr = await send(STATUS, "judge2", { ...result(T("nocommit-branch"), SHA_OK), from: "judge2", body: { commits: [], no_commit_reason: "check only", sha_tested: SHA_BASE } });
   r = verifier(["--result-id", String(rBr)], {}, "judge2");
   const vBr = (await vs(T("nocommit-branch")))[0];
-  expect(vBr?.verified === false && vBr.sha === SHA_BASE && !vBr.checks.some(c => /commit: SKIP/.test(c.tail ?? "")),
-    "commits:[] from a sender whose worker/<sender> exists: verified at that branch HEAD (ok.txt absent there → FAIL), no SKIP", { err: r.err.slice(-400), vBr });
+  expect(vBr?.verified === false && vBr.sha === SHA_BASE,
+    "commits:[] with tested_sha at SHA_BASE: verified at that sha (ok.txt absent there → FAIL)", { err: r.err.slice(-400), vBr });
   g("branch", "-D", "worker/judge2");
+
+  // New ENV reasons: tested-ref-unknown (no tested_sha), tested-ref-unreachable (sha not reachable), unprovisioned (workspace has no node_modules).
+  await send(INBOX, "orchestrator", task(T("nocommit-unknown"), [{ name: "test", run: "test -f ok.txt" }]));
+  const rUnk = await send(STATUS, "core", { ...result(T("nocommit-unknown"), SHA_OK), body: { commits: [], no_commit_reason: "testing unknown ref" } });
+  r = verifier(["--result-id", String(rUnk)]);
+  const vUnk = (await vs(T("nocommit-unknown")))[0];
+  expect(r.code === 0 && vUnk?.verified === null && vUnk.checks[0].name === "tested-ref" && vUnk.checks[0].status === "ENV" && vUnk.checks[0].env_reason === "tested-ref-unknown",
+    "commits:[] with no tested_sha: ENV tested-ref-unknown (verified null), nothing run", { code: r.code, err: r.err.slice(-400), vUnk });
+
+  const UNREACHABLE = "deadbeefdeadbeefdeadbeef";
+  await send(INBOX, "orchestrator", task(T("nocommit-unreachable"), [{ name: "test", run: "test -f ok.txt" }]));
+  const rUnr = await send(STATUS, "core", { ...result(T("nocommit-unreachable"), SHA_OK), body: { commits: [], no_commit_reason: "testing unreachable ref", sha_tested: UNREACHABLE } });
+  r = verifier(["--result-id", String(rUnr)]);
+  const vUnr = (await vs(T("nocommit-unreachable")))[0];
+  expect(r.code === 0 && vUnr?.verified === null && vUnr.checks[0].status === "ENV" && vUnr.checks[0].env_reason === "tested-ref-unreachable",
+    "commits:[] with unreachable tested_sha: ENV tested-ref-unreachable (verified null), nothing run", { code: r.code, err: r.err.slice(-400), vUnr });
 
   // SKIP rows posted directly: accepted with skip_reason, ignored by the verdict; all-SKIP is not verified.
   const post = (rid, checks) => rest("POST", "/verifications", { status_channel: STATUS, result_id: rid, checks });
@@ -751,6 +802,85 @@ module.exports = class { close() {} };\n`);
   expect(ra?.state === "done" && ra.verified === null && JSON.stringify(ra.verification_env) === '["test"]' && !ra.verification_failed, "ledger: env-only keeps the worker's state, verified null, verification_env", ra);
   const open12 = JSON.parse((await mcp("get_task_ledger", { status_channel: STATUS, only_open: true })).text).tasks.map(t => t.task_id);
   expect(open12.includes(T("env-abi")) && !open12.includes(T("pass")), "get_task_ledger(only_open) still lists env-only rows (needs re-verify), not verified done ones", open12);
+  // pass_condition: a red spec or an unevaluable prose condition is SKIP 'unverifiable', never FAIL (dx-status #225920)
+  {
+    const { conditionKind, unverifiable, classifyEnv } = await import("./verify-result.mjs");
+    const kinds = {
+      success: ["", "exit 0", "exits 0", "exit code 0", "zero exit", "all pass", "all suites pass", "all green", "tests pass", "passes", "clean tree", "ok",
+        "0 failures", "0 errors", "no errors", "no new failures", "no warnings", "does not fail", "doesn't fail", "never fails", "not red",
+        "only files.write in commit — exits 0", "the new specs fail and the rest pass", "lint clean, no errors",
+        // punctuated tokens between the negation and the failure word (cb-status #226847)
+        "no node:crypto error", "compiles, no node:crypto error", "no @acme/api errors", "no foo.bar() failures"],
+      "expects-failure": ["only the new option-B specs fail; list them", "fails", "red", "spec is red", "non-zero exit", "exit 1", "exits with code 2",
+        "the new test fails with an assertion error", "does not pass", "not green", "errors on the bad input"],
+      // live prose conditions from cb-status #226847: strict, never softened
+      prose: ["list them", "tests run", "only files.write in commit", "prints the commit", "shows the diff",
+        "compiles", "260/260", "100% branches", "dist/main.js emitted", "only owned files", "only granted files"],
+    };
+    for (const [want, list] of Object.entries(kinds))
+      for (const pc of list) expect(conditionKind(pc) === want, `conditionKind('${pc}') → ${want}`, conditionKind(pc));
+    expect(conditionKind(undefined) === "success" && conditionKind(null) === "success", "conditionKind: a missing pass_condition stays strict (success)");
+    // only expects-failure or checks[].expect === 'fail' softens; success and prose keep their status (#226847)
+    for (const pc of [...kinds.prose, ...kinds.success])
+      expect(unverifiable({ pass_condition: pc }, "FAIL", 1) === null, `unverifiable('${pc}', exit 1) → null (FAIL stands)`);
+    expect(unverifiable({ pass_condition: "no node:crypto error" }, "PASS", 0) === null, "a green 'no node:crypto error' run is PASS, not SKIP");
+    expect(/^unverifiable: pass_condition expects a failing run, exit 1 /.test(unverifiable({ pass_condition: "spec is red" }, "FAIL", 1) || ""), "expects-failure + exit 1 → SKIP reason");
+    expect(unverifiable({ pass_condition: "compiles", expect: "fail" }, "FAIL", 2) === "unverifiable: check expects a failing run (expect: fail), exit 2 ('compiles')",
+      "checks[].expect='fail' softens a red run even on a prose condition", unverifiable({ pass_condition: "compiles", expect: "fail" }, "FAIL", 2));
+    expect(/expect: fail\), exit 0/.test(unverifiable({ pass_condition: "list them", expect: "FAIL" }, "PASS", 0) || ""), "checks[].expect='fail' + a green run → SKIP, not PASS");
+    expect(unverifiable({ pass_condition: "compiles", expect: "pass" }, "FAIL", 1) === null && unverifiable({ pass_condition: "spec is red" }, "ENV", 1) === null,
+      "expect other than 'fail' does not soften; ENV is never turned into SKIP");
+    // db5b3d3 (SH_CNF + classifyEnv): 'pnpm: command not found' from the check's own run line is ENV command-not-found
+    const noPnpm = { PATH: "/usr/bin:/bin" };
+    const pn = classifyEnv("pnpm --filter @acme/api typecheck", "bash: line 1: pnpm: command not found\n", 127, dir, noPnpm);
+    expect(pn?.reason === "command-not-found" && /command not found: pnpm/.test(pn.detail), "classifyEnv: 'bash: pnpm: command not found' on the check's own line (pnpm absent) → ENV command-not-found", pn);
+
+    // #225920's check set end to end: typecheck/lint on a missing package manager, spec-red expecting red, a strict committed check
+    const PM = "pnpm-dx-missing-zz"; // pnpm itself sits next to the test's node, so a stand-in name plays the verifier's missing pnpm
+    const red = await envCase("spec-red-225920", [
+      { name: "typecheck", run: `${PM} --filter @acme/api typecheck`, pass_condition: "exit 0" },
+      { name: "lint", run: `${PM} --filter @acme/api lint`, pass_condition: "exit 0" },
+      { name: "spec-red", run: "echo 'FAIL cane-payments option-B: a'; echo 'FAIL cane-payments option-B: b'; exit 1", pass_condition: "only the new option-B specs fail; list them" },
+      { name: "committed", run: "git show HEAD --name-only", pass_condition: "only files.write in commit" },
+    ]);
+    const by = Object.fromEntries((red.v?.checks || []).map(c => [c.name, c]));
+    expect(red.r.code === 0 && by.typecheck?.status === "ENV" && by.typecheck.env_reason === "command-not-found" && by.lint?.status === "ENV",
+      "#225920: typecheck/lint on a missing package manager → ENV command-not-found", { err: red.r.err.slice(-400), checks: red.v?.checks });
+    expect(by["spec-red"]?.status === "SKIP" && /^unverifiable: pass_condition expects a failing run, exit 1 \('only the new option-B specs fail; list them'\)$/.test(by["spec-red"].skip_reason || "")
+      && /option-B: b/.test(by["spec-red"].tail || ""), "#225920: spec-red (exit 1, condition expects failing specs) → SKIP unverifiable, failing specs kept in the tail", by["spec-red"]);
+    expect(by.committed?.status === "PASS", "#225920: a prose condition with exit 0 stays PASS", by.committed);
+    const rr = row(await ledger(), T("spec-red-225920"));
+    expect(red.v?.verified === null && rr && !rr.verification_failed && rr.state !== "failed" && (rr.verification_skipped || []).includes("spec-red"),
+      "#225920: nothing under verification_failed (no 'harness failed' wake), spec-red listed as skipped, verified null", rr);
+
+    // cb-2026-11-22-verify-turbo-env (core 9a6af99): turbo's own "x Unable to find package manager binary", exit 1, no task run → ENV
+    const TNP = "  x Unable to find package manager binary: cannot find binary path";
+    const tb1 = await envCase("turbo-nopm", [{ name: "build", run: `printf '%s\\n' '${TNP}'; exit 1`, pass_condition: "exit 0" }]);
+    const tc = tb1.v?.checks?.[0];
+    expect(tc?.status === "ENV" && tc.env_reason === "command-not-found" && tb1.v?.verified === null
+      && /(^|\n)\[verify\] ENV command-not-found: turbo cannot find the package manager binary/.test(tc.tail || ""),
+      "turbo 'Unable to find package manager binary' (exit 1) end to end → ENV command-not-found with the [verify] tail line", tc ?? tb1.r.err.slice(-400));
+    const tb2 = await envCase("turbo-nopm-prefixed", [{ name: "build", run: `printf '%s\\n' '@acme/api:build: ${TNP.trim()}'; exit 1`, pass_condition: "exit 0" }]);
+    expect(tb2.v?.checks?.[0]?.status === "FAIL" && !tb2.v.checks[0].env_reason, "the same message under a '<pkg>:<task>: ' prefix end to end stays FAIL", tb2.v?.checks?.[0]);
+
+    // strictness: success and prose keep a non-zero exit FAIL; only expects-failure softens it; a green red spec is not PASS
+    const one =async (id, run, pass_condition) => (await envCase(id, [{ name: "t", run, pass_condition }])).v;
+    let v = await one("pc-exit0", "exit 1", "exit 0");
+    expect(v?.verified === false && v.checks[0].status === "FAIL" && !v.checks[0].skip_reason, "'exit 0' with exit 1 → FAIL (strict)", v);
+    v = await one("pc-allpass", "exit 1", "all pass");
+    expect(v?.verified === false && v.checks[0].status === "FAIL", "'all pass' with exit 1 → FAIL", v);
+    v = await one("pc-mixed", "exit 1", "the new specs fail and the rest pass");
+    expect(v?.verified === false && v.checks[0].status === "FAIL", "a condition naming both failing and passing → FAIL (success wording keeps it strict)", v);
+    v = await one("pc-prose", "exit 3", "list them");
+    expect(v?.verified === false && v.checks[0].status === "FAIL" && !v.checks[0].skip_reason, "prose with exit 3 → FAIL (strict, #226847)", v);
+    v = await one("pc-compiles", "exit 2", "compiles");
+    expect(v?.verified === false && v.checks[0].status === "FAIL", "live prose 'compiles' with exit 2 → FAIL, verified false", v);
+    v = await one("pc-nocrypto", "true", "compiles, no node:crypto error");
+    expect(v?.verified === true && v.checks[0].status === "PASS", "'compiles, no node:crypto error' green → PASS, not SKIP", v);
+    v = await one("pc-redgreen", "true", "spec is red");
+    expect(v?.verified === null && v.checks[0].status === "SKIP" && /expects a failing run, exit 0/.test(v.checks[0].skip_reason || ""), "an expects-failure check that exits 0 → SKIP, not PASS", v);
+  }
+
   // the environment is fixed: a re-verify replaces the ENV row, keeping it in history
   writeFileSync(join(marks, "abi-fixed"), "");
   r = verifier(["--result-id", String(rAbi)]);
@@ -1114,7 +1244,7 @@ exit 0
   await send(INBOX, "orchestrator", task(T("dt-merged"), [{ name: "test", run: `touch ${marks}/dt-merged; test -f ok.txt` }]));
   await brCase("dt-pre", PRE, "wk7");
   await send(INBOX, "orchestrator", task(T("dt-nocommit"), [{ name: "test", run: `touch ${marks}/dt-nocommit; test -f ok.txt` }]));
-  await send(STATUS, "wk8", { ...result(T("dt-nocommit"), M0), body: { commits: [], no_commit_reason: "check only" } });
+  await send(STATUS, "wk8", { ...result(T("dt-nocommit"), M0), body: { commits: [], no_commit_reason: "check only", sha_tested: M0 } });
   const t1 = Date.now();
   // After the dispatches: worker/core commits A, then sprint close merges it into main.
   const A = gAt(later, "commit-tree", tree, "-p", M0, "-m", "the task's own commit").stdout.trim();
@@ -1180,8 +1310,8 @@ exit 0
     { name: "fail", run: `node ${leaker} ${marks}/leak-fail; exit 1` },
     { name: "timeout", run: `node ${leaker} ${marks}/leak-timeout; sleep 30`, timeout_s: 2 },
   ]));
-  // No commits: verified at worker/core HEAD (section 16 moved main past SHA_OK, so citing it would be refused).
-  const reapRid = await send(STATUS, "core", { ...result(T("reap"), SHA_OK), body: { commits: [], no_commit_reason: "reap fixture" } });
+  // No commits but with tested_sha so checks run (needed for reaping test).
+  const reapRid = await send(STATUS, "core", { ...result(T("reap"), SHA_OK), body: { commits: [], no_commit_reason: "reap fixture", sha_tested: SHA_OK } });
   const reapRun = verifier(["--result-id", String(reapRid)]);
   const reapV = (await vs(T("reap")))[0];
   expect(reapV?.checks.map(c => c.status).join(",") === "PASS,FAIL,FAIL" && reapV.checks[2].timed_out === true, "reap fixture: pass, fail and timeout checks ran", reapV ?? reapRun.err.slice(-400));
@@ -1195,7 +1325,7 @@ exit 0
 
   // The incident itself: launchd stopped the verifier mid-check; the detached check and its brokers lived on.
   await send(INBOX, "orchestrator", task(T("reap-sig"), [{ name: "slow", run: `echo $$ > ${marks}/sig-shell; node ${leaker} ${marks}/leak-sig; sleep 60` }]));
-  const sigRid = await send(STATUS, "core", { ...result(T("reap-sig"), SHA_OK), body: { commits: [], no_commit_reason: "reap fixture" } });
+  const sigRid = await send(STATUS, "core", { ...result(T("reap-sig"), SHA_OK), body: { commits: [], no_commit_reason: "reap fixture", sha_tested: SHA_OK } });
   const sv2 = spawn(process.execPath, [join(ROOT, "verify-result.mjs"), "--status-channel", STATUS, "--repo", repo, "--worker", "core", "--result-id", String(sigRid)],
     { env: cleanEnv({ BROKER_URL: BASE, BROKER_SECRET: SECRET }), stdio: ["ignore", "ignore", "pipe"] });
   let sigErr = ""; sv2.stderr.on("data", d => { sigErr += d; });
@@ -1289,6 +1419,23 @@ exit 0
     eq("the dispatch's own command line does not parse", cl("if then", "bash: -c: line 1: syntax error near unexpected token `then'\n", 2), "syntax-error");
     eq("test printed a syntax-error line, exit 2, line parses", cl("echo 'bash: -c: line 1: syntax error'; exit 2", "bash: -c: line 1: syntax error\n", 2), null);
     eq("plain failure", cl("false", "boom\n", 1), null);
+    // cb-2026-11-19-verifier-pnpm-path: a shell started by path prints its argv0 ('/bin/bash: pnpm: command not found',
+    // the form dx saw for a missing package manager): still the check's own shell, still ENV when the word is absent.
+    const npm0 = { PATH: "/usr/bin:/bin" };
+    eq("path-qualified shell, package manager absent", classifyEnv("pnpm-zz-absent typecheck", "/bin/bash: pnpm-zz-absent: command not found\n", 127, cdir, npm0), "command-not-found", /command not found: pnpm-zz-absent/);
+    eq("path-qualified shell with line N", classifyEnv("pnpm-zz-absent lint", "/bin/bash: line 1: pnpm-zz-absent: command not found\n", 127, cdir, npm0), "command-not-found", /pnpm-zz-absent/);
+    eq("path-qualified shell, missing program path", cl("/opt/nope/bin/pnpm test", "/bin/bash: /opt/nope/bin/pnpm: No such file or directory\n", 127), "command-not-found", /interpreter or program missing: \/opt\/nope\/bin\/pnpm/);
+    eq("path-qualified shell, but the command exists", cl("echo '/bin/bash: ls: command not found'; exit 127", "/bin/bash: ls: command not found\n", 127), null);
+    eq("path-qualified not-found line, exit 1", cl("pnpm-zz-absent x", "/bin/bash: pnpm-zz-absent: command not found\n", 1), null);
+    // cb-2026-11-22-verify-turbo-env (core 9a6af99): turbo's own top-level error, not 127, no task run
+    const TNP = "  x Unable to find package manager binary: cannot find binary path\n";
+    eq("turbo: package manager binary not found, exit 1", cl("turbo run build", TNP, 1), "command-not-found", /^turbo cannot find the package manager binary/);
+    eq("turbo: unicode × marker, exit 1", cl("turbo run build", "  × Unable to find package manager binary: cannot find binary path\n", 1), "command-not-found", /turbo cannot find/);
+    eq("turbo: names the packageManager from package.json", (() => { const d2 = join(cdir, "pm"); mkdirSync(d2, { recursive: true });
+      writeFileSync(join(d2, "package.json"), JSON.stringify({ name: "r", packageManager: "pnpm@9.1.0" })); return classifyEnv("turbo run build", TNP, 1, d2, cenv); })(), "command-not-found", /\(pnpm, from packageManager\)/);
+    eq("turbo: same message under a '<pkg>:<task>: ' prefix", cl("turbo run build", "@acme/api:build:   x Unable to find package manager binary: nope\n", 1), null);
+    eq("turbo: message plus a Tasks summary and a TS error", cl("turbo run build", `${TNP}src/a.ts(1,1): error TS2322: bad\n Tasks:    1 successful, 2 total\n`, 1), null);
+    eq("turbo: message with exit 0", cl("turbo run build", TNP, 0), null);
 
     // 19b. a second scratch broker: NSD is credential-bound (manifest orchestrator 'dx-orch' too), NSU is not listed.
     // a commit made after every dispatch below (section 16 left main's tip dated in the past), on main as if merged
@@ -1515,8 +1662,298 @@ exit 0
       const rt = await rr.text();
       s = await sCase("manifest-setup", [{ name: "test", run: "test ! -e " + mplant + " && test -L node_modules" }]);
       expect(s.row?.verified === true && !existsSync(mplant) && !/\[setup\]/.test(s.c0?.tail), "a 'setup' key in a registered manifest is never run", { reg: rt.slice(0, 300), row: s.row });
+
+      // ── 21. unprovisioned pnpm workspace → ENV, not FAIL (core db5b3d3): unprovisioned() / classifyEnv over tmp fixtures ──
+      console.log("\n21. verifier: unprovisioned workspace is ENV unprovisioned; provisioned or unrelated stays FAIL");
+      const { classifyEnv: clEnv, unprovisioned: unprov } = await import("./verify-result.mjs");
+      const uenv = { PATH: process.env.PATH };
+      let uid = 0;
+      // spec: { "<rel>": { pkg: package.json, nm: [installed module/bin names] | true (empty node_modules) | undefined (bare) } }
+      const fx = (spec) => {
+        const root = join(dir, `unprov-${++uid}`);
+        mkdirSync(root, { recursive: true });
+        writeFileSync(join(root, "pnpm-workspace.yaml"), "packages:\n  - 'apps/*'\n  - 'packages/*'\n"); // members are only the declared ones (c91dd09)
+        for (const [rel, { pkg, nm }] of Object.entries(spec)) {
+          const d = join(root, rel); mkdirSync(d, { recursive: true });
+          writeFileSync(join(d, "package.json"), JSON.stringify(pkg));
+          if (nm) {
+            mkdirSync(join(d, "node_modules", ".bin"), { recursive: true });
+            for (const n of Array.isArray(nm) ? nm : []) {
+              mkdirSync(join(d, "node_modules", n), { recursive: true });
+              writeFileSync(join(d, "node_modules", n, "package.json"), JSON.stringify({ name: n }));
+              if (!n.startsWith("@")) writeFileSync(join(d, "node_modules", ".bin", n), "#!/bin/sh\n");
+            }
+          }
+        }
+        return root;
+      };
+      const api = { name: "@acme/api", scripts: { test: "vitest run" }, devDependencies: { vitest: "1" }, dependencies: { zod: "3" } };
+      const shared = { name: "@acme/shared", scripts: { test: "vitest run" }, devDependencies: { vitest: "1", "@types/node": "20" }, dependencies: { zod: "3" } };
+      const rootPkg = { pkg: { name: "root", private: true }, nm: true };
+      const bareWs = () => fx({ ".": rootPkg, "apps/api": { pkg: api }, "packages/shared": { pkg: shared } });
+      const provWs = () => fx({ ".": rootPkg, "apps/api": { pkg: api, nm: ["vitest", "zod"] }, "packages/shared": { pkg: shared, nm: ["vitest", "zod", "@types/node"] } });
+      const uc = (root, run, out, code = 1) => clEnv(run, out, code, root, uenv);
+      const ueq = (label, got, want, detailRe) => expect((got?.reason ?? null) === want && (!detailRe || detailRe.test(got?.detail ?? "")), `unprovisioned: ${label} → ${want ?? "null (stays FAIL)"}`, got);
+      const NM_MISSING = " WARN  Local package.json exists, but node_modules missing, did you mean to install?\n";
+      const TS2307 = "error TS2307: Cannot find module 'zod' or its corresponding type declarations.\n";
+
+      // nested "command not found" from a package script (pnpm/npm run → sh -c), three forms
+      ueq("plain 'sh: vitest: command not found'", uc(bareWs(), "pnpm test", "> @acme/api@ test\n> vitest run\n\n@acme/api:test: sh: vitest: command not found\n ELIFECYCLE  Test failed.\n"), "unprovisioned", /unprovisioned workspace: apps\/api has no node_modules/);
+      ueq("turbo-prefixed 'sh: vitest: command not found'", uc(bareWs(), "pnpm turbo test", "@acme/shared:test: sh: vitest: command not found\n"), "unprovisioned", /unprovisioned workspace: (apps\/api|packages\/shared) has no node_modules/);
+      ueq("pnpm 'Command \"vitest\" not found'", uc(bareWs(), "pnpm -r test", 'apps/api/package.json\n ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL  Command "vitest" not found\n'), "unprovisioned", /unprovisioned workspace: apps\/api has no node_modules \(vitest: command not found\)/);
+      // the same output once the packages are provisioned is the worker's FAIL
+      ueq("same 'sh: vitest: command not found', packages have node_modules", uc(provWs(), "pnpm test", "sh: vitest: command not found\n"), null);
+      ueq("same pnpm 'Command not found', packages have node_modules", uc(provWs(), "pnpm -r test", ' ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL  Command "vitest" not found\n'), null);
+      ueq("bin no package script uses (jest) in a bare workspace", uc(bareWs(), "pnpm test", "sh: jest: command not found\n"), null);
+      ueq("bin on the verifier's PATH is not missing", uc(bareWs(), "pnpm test", "sh: ls: command not found\n"), null);
+      ueq("a bare package without declared dependencies is not unprovisioned", uc(fx({ ".": { pkg: { name: "root" }, nm: true }, "packages/x": { pkg: { name: "x", scripts: { test: "vitest run" } } } }), "pnpm test", "sh: vitest: command not found\n"), null);
+      ueq("exit 0 is never reclassified", uc(bareWs(), "pnpm test", "sh: vitest: command not found\n", 0), null);
+
+      // TS2307 / Cannot find module
+      ueq("TS2307 for a declared-but-missing dep (zod)", uc(bareWs(), "pnpm tsc", `apps/api/src/a.ts(1,19): ${TS2307}Cannot find module 'zod'\n`), "unprovisioned", /unprovisioned workspace: \S+ has no node_modules \(declared zod is not installed\)/);
+      ueq("TS2307 for an undeclared module (lodash)", uc(bareWs(), "pnpm tsc", "src/a.ts(1,19): error TS2307: Cannot find module 'lodash' or its corresponding type declarations.\n"), null);
+      ueq("node 'Cannot find module' for an undeclared module", uc(bareWs(), "node x.js", "Error: Cannot find module 'lodash'\n"), null);
+      ueq("declared dep installed in one package, missing in the bare one", uc(fx({ ".": { pkg: { name: "root" }, nm: true }, "packages/a": { pkg: { name: "a", dependencies: { zod: "3" } }, nm: ["zod"] }, "packages/b": { pkg: { name: "b", dependencies: { zod: "3" } } } }), "pnpm tsc", `packages/b/src/a.ts(1,19): ${TS2307}Cannot find module 'zod'\n`), "unprovisioned", /packages\/b/);
+      // turbo prefix picks the right package when both declare the module
+      ueq("turbo prefix @acme/shared picks packages/shared, not apps/api", uc(bareWs(), "pnpm turbo build", `@acme/shared:build: src/a.ts(1,19): ${TS2307}@acme/shared:build: Cannot find module 'zod'\n`), "unprovisioned", /unprovisioned workspace: packages\/shared /);
+      ueq("turbo prefix @acme/api picks apps/api, not packages/shared", uc(bareWs(), "pnpm turbo build", "@acme/api:build: Cannot find module 'zod'\n"), "unprovisioned", /unprovisioned workspace: apps\/api /);
+      // TS2580 with @types/node
+      ueq("TS2580 with @types/node declared and not installed", uc(bareWs(), "pnpm tsc", "packages/shared/src/a.ts(2,9): error TS2580: Cannot find name 'process'. Do you need to install type definitions for node? Try `npm i --save-dev @types/node`.\n"), "unprovisioned", /declared @types\/node is not installed/);
+      ueq("TS2580 with @types/node installed", uc(provWs(), "pnpm tsc", "src/a.ts(2,9): error TS2580: Cannot find name 'process'.\n"), null);
+      ueq("TS2580 with @types/node declared by no package", uc(fx({ ".": { pkg: { name: "root" }, nm: true }, "packages/a": { pkg: { name: "a", dependencies: { zod: "3" } } } }), "pnpm tsc", "src/a.ts(2,9): error TS2580: Cannot find name 'process'.\n"), null);
+
+      // pnpm "node_modules missing"
+      ueq("pnpm 'Local package.json exists, but node_modules missing' + bare package", uc(bareWs(), "pnpm test", `@acme/api:test: ${NM_MISSING}`), "unprovisioned", /pnpm: node_modules missing/);
+      ueq("pnpm 'node_modules missing', turbo-prefixed, picks that package", uc(bareWs(), "pnpm turbo test", `@acme/shared:test: ${NM_MISSING}`), "unprovisioned", /unprovisioned workspace: packages\/shared /);
+      ueq("pnpm 'node_modules missing' with every package provisioned", uc(provWs(), "pnpm test", NM_MISSING), null);
+
+      // a genuine failure in a bare workspace
+      ueq("assertion failure in a bare workspace", uc(bareWs(), "pnpm test", " FAIL  src/a.test.ts > adds\nAssertionError: expected 2 to be 3\n Test Files  1 failed (1)\n"), null);
+      ueq("assertion failure that merely mentions vitest", uc(bareWs(), "pnpm test", "> vitest run\nAssertionError: expected 'vitest' to be 'jest'\n"), null);
+      expect(unprov("sh: vitest: command not found\n", undefined, uenv) === null, "unprovisioned(): no cwd → null", null);
+      expect(unprov("", bareWs(), uenv) === null, "unprovisioned(): empty output → null", null);
+
+      // ── 21b. cb-2026-11-18-verifier-pnpm-workspace-deps: per-package node_modules link, unprefixed pnpm cnf, probe stdin ──
+      // an unprefixed nested cnf under pnpm's "> <name>@<version> <script> <dir>" header (dx verification 779, test check)
+      ueq("unprefixed 'sh: vitest: command not found' under pnpm's '> @acme/api@0.0.1 test' header", uc(bareWs(), "pnpm --filter @acme/api test", "\n> @acme/api@0.0.1 test /elsewhere/apps/api\n> vitest run\n\nsh: vitest: command not found\n ELIFECYCLE  Test failed. See above for more details.\n"), "unprovisioned", /unprovisioned workspace: apps\/api has no node_modules \(vitest: command not found\)/);
+      ueq("same unprefixed header case, packages provisioned", uc(provWs(), "pnpm --filter @acme/api test", "> @acme/api@0.0.1 test /elsewhere/apps/api\n> vitest run\n\nsh: vitest: command not found\n"), null);
+      ueq("TS2307 for zod with zod installed (a real resolution error) stays FAIL", uc(provWs(), "pnpm tsc", `apps/api/src/a.ts(1,19): ${TS2307}`), null);
+      ueq("real type error in a provisioned workspace", uc(provWs(), "pnpm tsc", "apps/api/src/a.ts(3,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"), null);
+
+      // linkNodeModules(scratch, sources): root + each workspace member from the first source with a root node_modules
+      {
+        const { linkNodeModules: lnm } = await import("./verify-result.mjs");
+        const src = provWs();
+        mkdirSync(join(src, "tools", "gen", "node_modules"), { recursive: true }); // not a workspace member: never linked
+        for (const rel of ["apps/api", "packages/shared"]) {
+          writeFileSync(join(src, rel, "node_modules", "zod", "index.js"), "module.exports = 'zod';\n");
+          writeFileSync(join(src, rel, "node_modules", ".bin", "vitest"), "#!/bin/sh\necho vitest-ran\n");
+          chmodSync(join(src, rel, "node_modules", ".bin", "vitest"), 0o755);
+        }
+        const scr = join(dir, `lnm-${++uid}`);
+        mkdirSync(scr);
+        writeFileSync(join(scr, "pnpm-workspace.yaml"), "packages:\n  - 'apps/*'\n  - 'packages/*'\n");
+        writeFileSync(join(scr, "package.json"), JSON.stringify(rootPkg.pkg));
+        for (const [rel, pkg] of [["apps/api", api], ["packages/shared", shared], ["tools/gen", { name: "gen" }]]) {
+          mkdirSync(join(scr, rel), { recursive: true }); writeFileSync(join(scr, rel, "package.json"), JSON.stringify(pkg));
+        }
+        mkdirSync(join(scr, "packages", "own", "node_modules"), { recursive: true }); // a member that already has one: kept
+        writeFileSync(join(scr, "packages", "own", "package.json"), JSON.stringify({ name: "own", dependencies: { zod: "3" } }));
+        const linked = lnm(scr, [join(dir, "no-such-source"), src]);
+        expect(JSON.stringify(linked) === JSON.stringify([".", "apps/api", "packages/shared"]) || (linked[0] === "." && linked.length === 3 && linked.includes("apps/api") && linked.includes("packages/shared")),
+          "linkNodeModules: links root first, then apps/api and packages/shared (members with a source node_modules)", linked);
+        expect(realpathSync(join(scr, "apps/api/node_modules")) === realpathSync(join(src, "apps/api/node_modules")), "linkNodeModules: apps/api/node_modules → the source's apps/api/node_modules", null);
+        expect(!existsSync(join(scr, "tools/gen/node_modules")), "linkNodeModules: a non-member dir (tools/gen) is not linked", null);
+        expect(!linked.includes("packages/own"), "linkNodeModules: a member that already has node_modules is left alone", linked);
+        expect(JSON.stringify(lnm(scr, [src])) === "[]", "linkNodeModules: a second run links nothing (idempotent)", null);
+        // the dx-shaped checks now find their deps: a package bin and a package module
+        const env0 = { PATH: process.env.PATH };
+        const bin = spawnSync("bash", ["-c", "cd apps/api && PATH=$PWD/node_modules/.bin:$PATH && vitest"], { cwd: scr, env: env0, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+        expect(bin.status === 0 && /vitest-ran/.test(bin.stdout), "linked scratch: apps/api finds its vitest bin", bin.stderr);
+        const mod = spawnSync(process.execPath, ["-e", "console.log(require('zod'))"], { cwd: join(scr, "packages/shared"), env: env0, encoding: "utf8" });
+        expect(mod.status === 0 && /zod/.test(mod.stdout), "linked scratch: packages/shared resolves zod", mod.stderr);
+        ueq("linked scratch: the nested cnf is no longer unprovisioned (a real miss stays FAIL)", uc(scr, "pnpm test", "@acme/api:test: sh: vitest: command not found\n"), null);
+        expect(JSON.stringify(lnm(join(dir, "lnm-none"), [join(dir, "no-such-source")])) === "[]", "linkNodeModules: no source with a node_modules → nothing linked", null);
+      }
+
+      // the command -v probe ignores stdin like the check, so a ~/.bashrc PATH addition does not hide a missing command
+      // (dx verification 780: 'bash: terraform: command not found' exit 127 posted FAIL; macOS bash 3.2 sources ~/.bashrc
+      // when stdin is a socket, which is Node's spawnSync default)
+      {
+        const home = join(dir, `home-${++uid}`), extra = join(home, ".local", "bin");
+        mkdirSync(extra, { recursive: true });
+        writeFileSync(join(extra, "tfakecli"), "#!/bin/sh\nexit 0\n"); chmodSync(join(extra, "tfakecli"), 0o755);
+        writeFileSync(join(home, ".bashrc"), `export PATH="${extra}:$PATH"\n`);
+        const henv = { PATH: "/usr/bin:/bin", HOME: home };
+        const tf = clEnv("tfakecli plan -input=false", "bash: line 1: tfakecli: command not found\n", 127, dir, henv);
+        expect(tf?.reason === "command-not-found" && /command not found: tfakecli/.test(tf.detail), "classifyEnv: exit 127 for a command only a ~/.bashrc PATH has → ENV command-not-found (probe ignores stdin)", tf);
+        const onPath = clEnv("tfakecli plan", "bash: line 1: tfakecli: command not found\n", 127, dir, { ...henv, PATH: `${extra}:/usr/bin:/bin` });
+        expect(onPath === null, "classifyEnv: the same line when the command IS on the check's PATH stays FAIL", onPath);
+      }
+
+      // verify() without --setup: one WARN per verification, heads each check's tail; none without a workspace marker
+      const wsRepo = (withLock) => {
+        g("checkout", "-q", "main");
+        rmSync(join(repo, "pnpm-lock.yaml"), { force: true });
+        if (withLock) writeFileSync(join(repo, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+        writeFileSync(join(repo, "ok.txt"), `ok\nsection 21 ${withLock ? "lock" : "nolock"}\n`);
+        g("add", "-A", "."); g("commit", "-qm", `section 21 ${withLock ? "with" : "without"} lockfile`);
+        return g("rev-parse", "HEAD").stdout.trim();
+      };
+      const wCase = async (name, sha) => {
+        const id = `${NSS}-${name}`;
+        await sreq("POST", "/messages", { channel: SIN, sender: "orchestrator", content: { ...task(id, [{ name: "t1", run: "true" }, { name: "t2", run: "true" }]), plan_required: false } }, OH);
+        const rid = (await sreq("POST", "/messages", { channel: SS, sender: "core", content: result(id, sha) })).body.id;
+        const v = sver(["--result-id", String(rid)]);
+        const row = (await sreq("GET", `/verifications?status_channel=${SS}&task_id=${id}`)).body?.verifications?.[0];
+        return { v, row };
+      };
+      let w = await wCase("ws-lock", wsRepo(true));
+      expect(w.row?.verified === true && w.row.checks.length === 2, "verify() on a pnpm-lock.yaml repo without --setup still runs both checks (verified true)", w.row ?? w.v.err.slice(-500));
+      expect((w.v.err.match(/WARN: .*pnpm workspace \(pnpm-lock\.yaml\) and VERIFY_SETUP is unset/g) || []).length === 1, "verify() logs exactly one WARN line per verification (not one per check)", w.v.err.slice(-600));
+      expect(w.row?.checks?.every(c => /\[verify\] WARN: pnpm workspace \(pnpm-lock\.yaml\), no VERIFY_SETUP — unprovisioned packages/.test(c.tail)), "the WARN line heads every check's tail", w.row?.checks?.map(c => c.tail));
+      w = await wCase("ws-nolock", wsRepo(false));
+      expect(w.row?.verified === true && !/WARN: .*VERIFY_SETUP is unset/.test(w.v.err) && w.row.checks.every(c => !/unprovisioned packages/.test(c.tail)), "without a lockfile or workspace marker: no WARN log line, none in any tail", w.row ? { err: w.v.err.slice(-400), tails: w.row.checks.map(c => c.tail) } : w.v.err.slice(-500));
+      // VERIFY_SETUP exit 1 and timeout → every check ENV setup-failed, none runs: already covered by section 20 cases 3 (exit 4) and 4 (timeout).
     } finally {
       sb.proc.kill("SIGTERM");
+    }
+  }
+
+  // cb-2026-11-23-env-reason-roundtrip-test: the dx verifier wedged for a day on env_reason 'db-unreachable', which
+  // verify-result.mjs emitted and the broker's ENV_REASONS lacked (POST /verifications 400, the result re-run forever).
+  console.log("\n22. env_reason round-trip: every reason the verifier emits is accepted; an unknown one degrades, others rethrow");
+  {
+    // The reasons are read from verify-result.mjs's source, not listed here, so a reason added there later fails 22a
+    // until lib/tools/sprint.js ENV_REASONS lists it too. Emit sites: classifyEnv's `reason: "x"`, `env_reason: "x"`
+    // (commit-missing, setup-failed) and envRef("x", …) (tested-ref-*).
+    const src = readFileSync(join(ROOT, "verify-result.mjs"), "utf8");
+    const emitted = [...new Set([...src.matchAll(/\b(?:env_)?reason: "([a-z][a-z-]*)"|\benvRef\("([a-z][a-z-]*)"/g)].map(m => m[1] || m[2]))].sort();
+    expect(emitted.length >= 10 && ["db-unreachable", "unprovisioned", "commit-missing", "setup-failed", "tested-ref-unknown"].every(r => emitted.includes(r)),
+      `the reason scan of verify-result.mjs finds its emit sites (${emitted.length}: ${emitted.join(", ")})`, emitted);
+    const ERS = `er${TAG}-status`;   // not a trust or verifier namespace: plain bearer auth
+    const erResult = async (id) => (await rest("POST", "/messages", { channel: ERS, sender: "core", content: result(`${ERS}-${id}`, SHA_OK) })).body.id;
+
+    // 22a. real-broker round-trip: one stored ENV check per emitted reason
+    for (const reason of emitted) {
+      const rid = await erResult(`rt-${reason}`);
+      const r = await rest("POST", "/verifications", { status_channel: ERS, result_id: rid, sha: SHA_OK,
+        checks: [{ name: "t", status: "ENV", env_reason: reason, exit_code: 1, tail: `env ${reason}` }] });
+      const v = (await rest("GET", `/verifications?status_channel=${ERS}&task_id=${ERS}-rt-${reason}`)).body?.verifications?.[0];
+      expect(r.status === 200 && r.body?.verified === null && v?.checks?.[0]?.status === "ENV" && v.checks[0].env_reason === reason,
+        `POST /verifications accepts ENV env_reason '${reason}' (stored, verified null)`, { status: r.status, body: r.body, stored: v?.checks });
+    }
+
+    // postVerification runs in a child: BROKER/SECRET are read at import, and this process imported verify-result.mjs
+    // (sections 10, 12, 19) with no BROKER_URL. The child talks to a proxy that forwards to the scratch broker except
+    // that it answers a db-unreachable ENV check with the broker's own 400 minus that reason — a broker from before bd14a25.
+    const { createServer } = await import("http");
+    const realErr = (await rest("POST", "/verifications", { status_channel: ERS, result_id: await erResult("probe"),
+      checks: [{ name: "t", status: "ENV", env_reason: "zz-no-such-reason", exit_code: 1 }] })).body;
+    expect(/^an ENV check needs env_reason [a-z|-]+$/.test(realErr?.error || "") && realErr.error.includes("|db-unreachable"),
+      "an unknown env_reason gets the broker's 400 listing its reasons (the text postVerification parses)", realErr);
+    const oldErr = { ...realErr, error: realErr.error.replace("|db-unreachable", "") };
+    const posts = [];
+    const proxy = createServer((req, res) => {
+      let raw = ""; req.on("data", d => raw += d);
+      req.on("end", async () => {
+        let body = null; try { body = JSON.parse(raw); } catch {}
+        if (req.method === "POST" && req.url === "/verifications") posts.push(body);
+        if (req.method === "POST" && req.url === "/verifications" && body?.checks?.some?.(c => c.status === "ENV" && c.env_reason === "db-unreachable")) {
+          res.writeHead(400, { "content-type": "application/json" }); return res.end(JSON.stringify(oldErr));
+        }
+        try {
+          const up = await fetch(`${BASE}${req.url}`, { method: req.method, headers: { "content-type": "application/json", authorization: req.headers.authorization || "" },
+            ...(raw && { body: raw }) });
+          res.writeHead(up.status, { "content-type": "application/json" }); res.end(await up.text());
+        } catch (e) { res.writeHead(502); res.end(String(e)); }
+      });
+    });
+    await new Promise(r => proxy.listen(0, "127.0.0.1", r));
+    const PROXY = `http://127.0.0.1:${proxy.address().port}`;
+    const pvDir = join(dir, "pv"); mkdirSync(pvDir, { recursive: true });
+    const pvJs = join(pvDir, "post-verification.mjs");   // not named verify-result.mjs: IS_MAIN stays false, silently
+    writeFileSync(pvJs, `import { postVerification } from ${JSON.stringify(pathToFileURL(join(ROOT, "verify-result.mjs")).href)};
+const body = JSON.parse(process.argv[2]);
+postVerification(body, { task_id: "t", result_id: body.result_id })
+  .then(r => console.log(JSON.stringify({ ok: r })), e => console.log(JSON.stringify({ error: String(e && e.message || e) })));
+`);
+    const pv = (body) => new Promise((resolve) => {
+      const p = spawn(process.execPath, [pvJs, JSON.stringify(body)], { env: cleanEnv({ BROKER_URL: PROXY, BROKER_SECRET: SECRET }), stdio: ["ignore", "pipe", "pipe"] });
+      let out = "", err = ""; p.stdout.on("data", d => out += d); p.stderr.on("data", d => err += d);
+      p.on("close", code => { let json = null; try { json = JSON.parse(out.trim().split("\n").pop()); } catch {} resolve({ code, json, err }); });
+    });
+    try {
+      // 22b. unknown reason → re-posted once as unprovisioned: verified null, real reason heads the tail, tail ≤ 2000, one WARN
+      const rid = await erResult("fallback");
+      const longTail = "x".repeat(2500) + "\nconnect ECONNREFUSED ::1:5432\n";
+      posts.length = 0;
+      const fb = await pv({ status_channel: ERS, result_id: rid, sha: SHA_OK, checks: [
+        { name: "db", status: "ENV", env_reason: "db-unreachable", exit_code: 1, tail: longTail },
+        { name: "lint", status: "PASS", exit_code: 0, tail: "ok" }] });
+      const v = (await rest("GET", `/verifications?status_channel=${ERS}&task_id=${ERS}-fallback`)).body?.verifications?.[0];
+      const db = v?.checks?.find(c => c.name === "db");
+      expect(fb.json?.ok?.verified === null && db?.status === "ENV" && db.env_reason === "unprovisioned" && v?.verified === null,
+        "postVerification, broker without db-unreachable: re-posted, verified null, check stored ENV unprovisioned", { out: fb.json, stored: v?.checks, err: fb.err.slice(-400) });
+      expect(/^\[verify\] env_reason db-unreachable unknown to this broker — posted as unprovisioned\n/.test(db?.tail || "") && db.tail.length <= 2000
+        && db.tail.endsWith("connect ECONNREFUSED ::1:5432\n"),
+        `the stored tail starts '[verify] env_reason db-unreachable unknown to this broker', keeps the output's end, ${db?.tail?.length} ≤ 2000 chars`, db?.tail?.slice(0, 200));
+      expect(v?.checks?.find(c => c.name === "lint")?.status === "PASS", "the other check of the verification is posted unchanged", v?.checks);
+      expect((fb.err.match(/WARN: .*the broker does not know env_reason db-unreachable/g) || []).length === 1 && posts.length === 2,
+        `exactly one WARN line naming the reason, and exactly one re-post (${posts.length} POSTs)`, { err: fb.err.slice(-500), posts: posts.length });
+
+      // 22c. an unrelated 400 (empty checks) is rethrown, not retried
+      posts.length = 0;
+      const un = await pv({ status_channel: ERS, result_id: await erResult("unrelated"), checks: [] });
+      expect(/→ 400 .*checks must be a non-empty array/.test(un.json?.error || "") && posts.length === 1 && !/WARN/.test(un.err),
+        `postVerification: an unrelated 400 (empty checks) is rethrown, not retried (${posts.length} POST)`, { out: un.json, posts: posts.length, err: un.err.slice(-300) });
+      // a known ENV reason in the same body is left as is: only the reason the 400 omits degrades
+      posts.length = 0;
+      const kn = await pv({ status_channel: ERS, result_id: await erResult("known"), checks: [
+        { name: "a", status: "ENV", env_reason: "db-unreachable", exit_code: 1 }, { name: "b", status: "ENV", env_reason: "node-abi", exit_code: 1 }] });
+      expect(kn.json?.ok?.checks?.map(c => c.env_reason).join(",") === "unprovisioned,node-abi" && posts.length === 2,
+        "a known reason beside the unknown one is posted unchanged (only db-unreachable degrades)", { out: kn.json, posts: posts.length });
+    } finally {
+      await new Promise(r => proxy.close(r));
+    }
+
+    // 22d. root turbo shape (dx): cached siblings replay prefixed 'Tests N passed' lines, @acme/db cannot reach
+    // Postgres and no unprefixed test count is printed → ENV db-unreachable (the probe must find 5432 refused here).
+    const { classifyEnv } = await import("./verify-result.mjs");
+    const net = await import("net");
+    const refused = (host) => new Promise(r => { const s = net.connect({ host, port: 5432 }); s.setTimeout(2000);
+      s.on("connect", () => { s.destroy(); r(false); }); s.on("timeout", () => { s.destroy(); r(false); }); s.on("error", e => r(e.code === "ECONNREFUSED")); });
+    const TURBO = [
+      "• Packages in scope: @acme/api, @acme/db, @acme/web",
+      "• Running test in 3 packages",
+      "@acme/web:test: cache hit, replaying logs 3f1c2a9e",
+      "@acme/web:test:  Test Files  12 passed (12)",
+      "@acme/web:test:       Tests  86 passed (86)",
+      "@acme/api:test: cache hit, replaying logs 8b0d4e17",
+      "@acme/api:test:       Tests  41 passed (41)",
+      "@acme/db:test: AggregateError [ECONNREFUSED]:",
+      "@acme/db:test:     at internalConnectMultiple (node:net:1118:18) {",
+      "@acme/db:test:   [errors]: [",
+      "@acme/db:test:     Error: connect ECONNREFUSED ::1:5432",
+      "@acme/db:test:     Error: connect ECONNREFUSED 127.0.0.1:5432",
+      "@acme/db:test:  ELIFECYCLE  Test failed. See above for more details.",
+      "@acme/db:test: ERROR: command finished with error: command (/w/packages/db) pnpm run test exited (1)",
+      "",
+      " Tasks:    2 successful, 3 total",
+      "Cached:    2 cached, 3 total",
+      " Failed:    @acme/db#test",
+      "",
+      " ERROR  run failed: command  exited (1)", ""].join("\n");
+    const tdir = join(dir, "turbo-db"); mkdirSync(tdir, { recursive: true });
+    writeFileSync(join(tdir, "package.json"), JSON.stringify({ name: "acme", private: true, packageManager: "pnpm@9.12.0" }));
+    if (await refused("::1") || await refused("127.0.0.1")) {
+      const got = classifyEnv("pnpm turbo run test", TURBO, 1, tdir, { PATH: process.env.PATH });
+      expect(got?.reason === "db-unreachable" && /:5432 refused, no test ran/.test(got.detail || ""),
+        "root turbo output: cached sibling 'Tests N passed' (prefixed) + @acme/db ECONNREFUSED ::1:5432 → ENV db-unreachable", got);
+      const ran = classifyEnv("pnpm turbo run test", TURBO.replace(" Tasks:", "      Tests  3 failed | 9 passed (12)\n Tasks:"), 1, tdir, { PATH: process.env.PATH });
+      expect(ran === null, "the same output with an unprefixed 'Tests 3 failed' count (tests ran) stays FAIL", ran);
+    } else {
+      console.log("  - skipped 22d: something listens on loopback :5432 on this host, the db-unreachable probe cannot agree");
     }
   }
 }

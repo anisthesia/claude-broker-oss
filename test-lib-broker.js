@@ -23,7 +23,7 @@ export function freePort() {
  * Retries on a fresh port (up to `attempts`) when the broker exits on EADDRINUSE.
  * Resolves { proc, port, base }; rejects "scratch broker did not start: <output>".
  */
-export async function startScratchBroker({ root, env, onData, attempts = 5, tries = 60, intervalMs = 150, settleMs = 300 }) {
+export async function startScratchBroker({ root, env, onData, attempts = 5, tries = 400, intervalMs = 150, settleMs = 300, startupMs = 60000 }) {
   for (let attempt = 1; ; attempt++) {
     const port = await freePort();
     const base = `http://127.0.0.1:${port}`;
@@ -34,15 +34,19 @@ export async function startScratchBroker({ root, env, onData, attempts = 5, trie
     proc.stderr.on("data", add);
     proc.on("close", () => { closed = true; });
     let up = false;
-    for (let i = 0; i < tries && !up && !closed; i++) {
+    // Bounded by tries AND a wall-clock deadline: under heavy host load (load avg >200 on 2026-11-20) a broker needs
+    // well over the old 9s to answer /health, and a slow start is not a failed start.
+    const deadline = Date.now() + startupMs;
+    for (let i = 0; i < tries && !up && !closed && Date.now() < deadline; i++) {
       try { up = (await fetch(`${base}/health`, { signal: AbortSignal.timeout(2000) })).ok; } catch {}
       if (!up && !closed) await sleep(intervalMs);
     }
     // A foreign process that grabbed the port can answer /health before our broker's EADDRINUSE exit lands.
     if (up) await sleep(settleMs);
     if (up && !closed) return { proc, port, base };
+    const exited = closed;
     if (!closed) { proc.kill("SIGKILL"); await new Promise(r => proc.once("close", r)); }
-    if (attempt >= attempts || !/EADDRINUSE|already listening/.test(out)) throw new Error(`scratch broker did not start:\n${out}`);
+    if (attempt >= attempts || !/EADDRINUSE|already listening/.test(out)) throw new Error(`scratch broker did not start${exited ? " (exited)" : ` (no /health in ${startupMs}ms)`}:\n${out}`);
     console.error(`[test-lib-broker] port ${port} was taken before the broker bound it; retrying on a fresh port (${attempt}/${attempts})`);
   }
 }

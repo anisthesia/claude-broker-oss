@@ -139,17 +139,34 @@ async function run() {
 
   // ── 6. purge_channel older_than_ms ───────────────────────────────────────
   console.log("\n6. purge_channel with older_than_ms");
-  const pch = `test-prune-${Date.now()}`;
-  await call(a, "send_message", { channel: pch, sender: "x", content: "old msg" });
-  await new Promise(r => setTimeout(r, 200));
-  await call(a, "send_message", { channel: pch, sender: "x", content: "new msg" });
-
-  // Prune messages older than 100ms (should remove first, keep second)
-  const pruneRes = await call(a, "purge_channel", { channel: pch, older_than_ms: 100 });
-  assert(pruneRes.includes("Pruned 1"), "purge_channel(older_than_ms) removes only old messages");
-
-  const afterPrune = await call(a, "read_messages", { channel: pch, since_id: 0 });
-  assert(afterPrune.includes("new msg") && !afterPrune.includes("old msg"), "recent message survives older_than_ms prune");
+  // older_than_ms timing (cb-2026-11-21-v2-purge-older-than-flake): old messages are sent OLDER_GAP_MS before the
+  // new ones and the cutoff sits OLDER_CUTOFF_MS in between. The old side is safe by construction (age >= gap >
+  // cutoff, time only moves forward); the new side needs sends + purge to finish inside the cutoff, so the elapsed
+  // time is measured and an attempt that ate the slack (loaded host) is rerun on fresh channels, never asserted.
+  const OLDER_GAP_MS = 2500, OLDER_CUTOFF_MS = 2000, OLDER_SLACK_MS = 250;
+  const olderRetry = async (scenario) => {
+    let r;
+    for (let n = 0; n < 3; n++) {
+      r = await scenario(n);
+      if (r.elapsed < OLDER_CUTOFF_MS - OLDER_SLACK_MS) break;
+      console.log(`  (older_than_ms attempt ${n + 1}: new-send+purge took ${r.elapsed}ms of ${OLDER_CUTOFF_MS}ms — host loaded, rerunning)`);
+    }
+    return r;
+  };
+  let pch;
+  const r6 = await olderRetry(async (n) => {
+    pch = `test-prune-${Date.now()}-${n}`;
+    await call(a, "send_message", { channel: pch, sender: "x", content: "old msg" });
+    await new Promise(r => setTimeout(r, OLDER_GAP_MS));
+    const t0 = Date.now();
+    await call(a, "send_message", { channel: pch, sender: "x", content: "new msg" });
+    const pruneRes = await call(a, "purge_channel", { channel: pch, older_than_ms: OLDER_CUTOFF_MS });
+    const elapsed = Date.now() - t0;
+    const afterPrune = await call(a, "read_messages", { channel: pch, since_id: 0 });
+    return { elapsed, pruneRes, afterPrune };
+  });
+  assert(r6.pruneRes.includes("Pruned 1"), "purge_channel(older_than_ms) removes only old messages");
+  assert(r6.afterPrune.includes("new msg") && !r6.afterPrune.includes("old msg"), "recent message survives older_than_ms prune");
 
   // ── 6b. purge_channels_by_prefix ──────────────────────────────────────────
   console.log("\n6b. purge_channels_by_prefix");
@@ -871,20 +888,24 @@ async function run() {
   assert(ss_ctrl_result.sprint.subject === "sprint-001", `sprint_summary: subject matches ('sprint-001', got '${ss_ctrl_result.sprint.subject}')`);
 
   // Gap 3: purge_channels_by_prefix with older_than_ms
-  const ext_pfx_ch1 = `test-ext-pfx-prune1-${Date.now()}`;
-  const ext_pfx_ch2 = `test-ext-pfx-prune2-${Date.now()}`;
   const ext_purge_prefix = "test-ext-pfx-prune";
-  await call(a, "send_message", { channel: ext_pfx_ch1, sender: "x", content: "old1" });
-  await call(a, "send_message", { channel: ext_pfx_ch2, sender: "x", content: "old2" });
-  await new Promise(r => setTimeout(r, 200));
-  await call(a, "send_message", { channel: ext_pfx_ch1, sender: "x", content: "new1" });
-  await call(a, "send_message", { channel: ext_pfx_ch2, sender: "x", content: "new2" });
-  await call(a, "purge_channels_by_prefix", { prefix: ext_purge_prefix, older_than_ms: 100 });
-  const after_pfx_prune1 = await call(a, "read_messages", { channel: ext_pfx_ch1, since_id: 0 });
-  const after_pfx_prune2 = await call(a, "read_messages", { channel: ext_pfx_ch2, since_id: 0 });
-  assert(!after_pfx_prune1.includes("old1") && after_pfx_prune1.includes("new1"),
+  let ext_pfx_ch1, ext_pfx_ch2;
+  const r3 = await olderRetry(async (n) => {
+    // the prefix purge only sees channels of this attempt; earlier attempts' channels are already purged or empty
+    const ch1 = ext_pfx_ch1 = `${ext_purge_prefix}1-${Date.now()}-${n}`, ch2 = ext_pfx_ch2 = `${ext_purge_prefix}2-${Date.now()}-${n}`;
+    await call(a, "send_message", { channel: ch1, sender: "x", content: "old1" });
+    await call(a, "send_message", { channel: ch2, sender: "x", content: "old2" });
+    await new Promise(r => setTimeout(r, OLDER_GAP_MS));
+    const t0 = Date.now();
+    await call(a, "send_message", { channel: ch1, sender: "x", content: "new1" });
+    await call(a, "send_message", { channel: ch2, sender: "x", content: "new2" });
+    await call(a, "purge_channels_by_prefix", { prefix: ext_purge_prefix, older_than_ms: OLDER_CUTOFF_MS });
+    const elapsed = Date.now() - t0;
+    return { elapsed, p1: await call(a, "read_messages", { channel: ch1, since_id: 0 }), p2: await call(a, "read_messages", { channel: ch2, since_id: 0 }) };
+  });
+  assert(!r3.p1.includes("old1") && r3.p1.includes("new1"),
     "purge_channels_by_prefix older_than_ms: old msg removed, new msg kept (ch1)");
-  assert(!after_pfx_prune2.includes("old2") && after_pfx_prune2.includes("new2"),
+  assert(!r3.p2.includes("old2") && r3.p2.includes("new2"),
     "purge_channels_by_prefix older_than_ms: old msg removed, new msg kept (ch2)");
 
   // Gap 4: purge_channel full purge

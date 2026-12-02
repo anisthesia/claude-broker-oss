@@ -10,6 +10,12 @@
  *   - get_task_ledger's open_question / blocked state follow the same rule
  *   - (core 5b8f298) the inbox match is exact: a later task_id that merely contains the question's
  *     (x-fix-tests vs x-fix) does not answer it; a plain-text row on the inbox does not break the scan
+ *   - (cb-2026-11-13-open-questions-reply-channel, dx #211916) a renamed asker (from 'dx-orch', no
+ *     'dx-dx-orch' channel) falls back to <ns>orchestrator as reply channel; body.answers_to (number or
+ *     array) / body.question_id / ref_id array close a question whatever the reply's task_id
+ *   - (cb-2026-11-14-open-questions-orch-reply-channel, cb-orchestrator #216235) an orchestrator asker's
+ *     reply channel is its namespace manifest's orchestrator-role inbox (source 'manifest') even when the
+ *     alias '<ns><asker>' has rows; answers on the alias still count; the loop's wake notes never do
  *   - (core 5b8f298) answers, plan-decisions, resolved, notes and statuses on an inbox are pruned at
  *     PRUNE_SIGNAL_MAX_AGE_MS like the question (REPLY_TYPES; REPLY_TYPES= restores the 48 h prune)
  *
@@ -30,6 +36,9 @@ const SECRET     = process.env.SHARED_SECRET || "";
 const RUN        = Date.now().toString(36);
 const P          = `toq${RUN}-`;
 const OTHER      = `toqx${RUN}-`;              // a different namespace
+const DX         = `toqd${RUN}-`;              // section 6: a namespace with no inbox for the renamed asker
+const MNS        = `toqm${RUN}`;               // section 7: a namespace with a registered manifest
+const MX         = `${MNS}-`;
 const hdr        = SECRET ? { Authorization: `Bearer ${SECRET}` } : {};
 
 let passed = 0, failed = 0;
@@ -128,7 +137,7 @@ console.log("\n3. get_task_ledger row.brain (shared-memory pilot field)");
   assert(eq(rows.get("b-orphan")?.brain, { recalled: 1, used: true, remembered: 1 }), "orphan-result row carries brain too", JSON.stringify(rows.get("b-orphan")));
   assert(rows.get("b-orphan-none")?.brain === null, "orphan-result row without a block: brain null");
   // other keys and derived state are unchanged by the block
-  const strip = (row) => { const { brain, task_id, subject, dispatch_id, dispatched_at, result_id, completed_at, ...rest } = row ?? {}; return rest; };
+  const strip = (row) => { const { brain, task_id, subject, dispatch_id, dispatched_at, result_id, completed_at, last_dispatch_id, ...rest } = row ?? {}; return rest; };
   assert(eq(strip(rows.get("b-plain")), strip(rows.get("b-none"))) && rows.get("b-plain")?.state === "done" && rows.get("b-plain")?.summary === "PASS — done",
     "brain block does not change state, summary or other row keys", JSON.stringify([strip(rows.get("b-plain")), strip(rows.get("b-none"))]));
   assert(Object.keys(rows.get("b-none") ?? {}).includes("brain") && Object.keys(rows.get("b-orphan-none") ?? {}).includes("brain"), "brain key present on every row shape");
@@ -218,8 +227,168 @@ console.log("\n5. replies are pruned at the signal cutoff, not 48 h (own DB, the
   }
 }
 
+console.log("\n6. dx #211916: renamed asker, answers pointing at the question id");
+{
+  // dx-orch's sender was renamed to 'orchestrator' but its questions still say from 'dx-orch': there is
+  // no <ns>dx-orch channel, the human answers on <ns>orchestrator, often one answer for several questions
+  // under another task_id (#211755 answers_to [211550, 211514], #211847 answers_to [211759, 211781]).
+  const st = `${DX}status`, orch = `${DX}orchestrator`;
+  const hq = (task_id, extra = {}) => send(st, "orchestrator", { type: "question", task_id, from: "dx-orch", to: "human", subject: `question ${task_id}`, body: { question: "?" }, ...extra });
+  const qNote   = await hq("d-note");     // human note on <ns>orchestrator with its task_id (orchestrate --answer)
+  const qArr1   = await hq("d-arr1");     // one answer, answers_to [qArr1, qArr2], other task_id
+  const qArr2   = await hq("d-arr2");
+  const qInt    = await hq("d-int");      // answers_to as a single number
+  const qQid    = await hq("d-qid");      // body.question_id on another channel
+  const qRefArr = await hq("d-refarr");   // ref_id as an array
+  const qOpen   = await hq("d-open");     // no answer at all (#203238 / #203277): stays open
+  // same sender and asker, no inbox of its own: stays on <ns>ghost (no blanket <ns>orchestrator fallback,
+  // whose wake notes carry worker question task_ids)
+  const qGhost  = await send(st, "ghost", { type: "question", task_id: "d-ghost", from: "ghost", to: "human", subject: "q ghost" });
+  const qNamed  = await hq("d-named", { body: { question: "?", expected_reply_channel: `${DX}side` } });
+  await send(orch, "human", { type: "note", task_id: "d-note", from: "human", to: "dx-orch", subject: "answer" });
+  await send(orch, "human", { type: "answer", task_id: "d-merge-gate", from: "human", subject: "both", body: { answers_to: [qArr1, qArr2], answer: "go" } });
+  await send(orch, "human", { type: "answer", task_id: "d-merge-db", from: "human", subject: "one", body: { answers_to: qInt } });
+  await send(`${DX}side2`, "human", { type: "note", from: "human", subject: "by id", body: { question_id: String(qQid) } });
+  await send(orch, "human", { type: "note", task_id: "d-x", from: "human", subject: "ref arr", ref_id: [qRefArr, 1] });
+  await send(orch, "human", { type: "note", task_id: "d-named", from: "human", subject: "wrong channel for a named reply" });
+  await send(orch, "human", { type: "note", task_id: "d-y", from: "human", subject: "text only", summary: `answers #${qOpen}`, body: { answers_to: "#" + qOpen } });
+  const r6 = JSON.parse((await call("open_questions", { prefix: DX })).text);
+  const byId = new Map(r6.open.map(o => [o.id, o]));
+  for (const [id, label] of [[qNote, "note with its task_id on <ns>orchestrator (renamed asker)"], [qArr1, "answers_to array, 1st"], [qArr2, "answers_to array, 2nd"],
+                             [qInt, "answers_to number"], [qQid, "body.question_id string, other channel"], [qRefArr, "ref_id array"]])
+    assert(!byId.has(id), `answered: ${label}`, JSON.stringify(byId.get(id)));
+  assert(byId.has(qOpen), "unanswered question stays open ('#N' text in answers_to does not count)");
+  assert(byId.has(qNamed) && byId.get(qNamed).expected_reply_channel === `${DX}side` && byId.get(qNamed).reply_channel_source === "named",
+    "named reply channel still wins: a reply on <ns>orchestrator does not close it", JSON.stringify(byId.get(qNamed)));
+  assert(byId.get(qOpen)?.expected_reply_channel === orch && byId.get(qOpen)?.reply_channel_source === "sender-inbox",
+    "renamed asker with no <ns><from> channel: expected_reply_channel is the broker sender's inbox <ns>orchestrator", JSON.stringify(byId.get(qOpen)));
+  assert(byId.get(qGhost)?.expected_reply_channel === `${DX}ghost` && byId.get(qGhost)?.reply_channel_source === "asker-inbox",
+    "asker = sender with no inbox: expected_reply_channel stays <ns><from>, not <ns>orchestrator", JSON.stringify(byId.get(qGhost)));
+  await send(orch, "orchestration-loop", { type: "note", task_id: "d-ghost", from: "orchestration-loop", subject: "wake" });
+  assert(JSON.parse((await call("open_questions", { prefix: DX })).text).open.some(o => o.id === qGhost),
+    "a wake note on <ns>orchestrator with the task_id does not close a worker question");
+  assert(r6.open_count === 3 && r6.answered_count === 6, `counts open=3 answered=6 (got ${r6.open_count}/${r6.answered_count})`);
+  // review advisory 1 (cb-status #213888): the asker's own later message pointing at its question (a re-ping
+  // carrying question_id / ref_id / answers_to) is not an answer; the same pointer from anyone else is.
+  const qSelf = await hq("d-self"), qOther = await hq("d-other");
+  await send(st, "orchestrator", { type: "note", task_id: "d-reping", from: "dx-orch", subject: "re-ping", ref_id: qSelf, body: { question_id: qSelf, answers_to: [qSelf] } });
+  await send(`${DX}side3`, "orchestrator", { type: "status", task_id: "d-reping2", from: "dx-orch", subject: "still waiting", ref_id: [qSelf] });
+  await send(`${DX}side3`, "human", { type: "note", task_id: "d-reping3", from: "human", subject: "answer", body: { question_id: qOther } });
+  const rSelf = JSON.parse((await call("open_questions", { prefix: DX })).text);
+  assert(rSelf.open.some(o => o.id === qSelf), "the asker's own re-ping (ref_id / question_id / answers_to) does not close its question", JSON.stringify(rSelf.open.map(o => o.id)));
+  assert(!rSelf.open.some(o => o.id === qOther), "the same question_id pointer from another sender still closes it");
+  // an asker whose inbox exists keeps it, reported as asker-inbox
+  const r1 = JSON.parse((await call("open_questions", { prefix: P })).text);
+  assert(r1.open.find(o => o.task_id === "t-early")?.reply_channel_source === "asker-inbox", "existing asker inbox: reply_channel_source asker-inbox");
+}
+
+console.log("\n7. #216235: orchestrator asker replies on the manifest's orchestrator inbox");
+{
+  const admin = new Client({ name: "test-open-questions-admin", version: "1.0" });
+  await admin.connect(new StreamableHTTPClientTransport(new URL(`${BROKER_URL}?role=admin`), { requestInit: { headers: hdr } }));
+  const reg = await admin.callTool({ name: "register_namespace", arguments: { manifest: JSON.stringify({
+    ns: MNS, version: "3.0", strict: false,
+    workers: [{ name: "orchestrator", inbox: `${MX}orchestrator`, role: "orchestrator" }, { name: "w1", inbox: `${MX}w1`, role: "worker" }],
+    channels: [{ name: `${MX}status`, kind: "status", types: ["result", "status", "question"] }],
+  }) } });
+  assert(!reg.isError, "register a throwaway manifest", reg.content?.[0]?.text);
+  const st = `${MX}status`, orch = `${MX}orchestrator`, alias = `${MX}dx-orch`;
+  // the stale alias already holds rows from people who followed the old '<ns><asker>' hint
+  await send(alias, "human", { type: "note", task_id: "m-seed", from: "human", to: "dx-orch", subject: "misdirected answer" });
+  const oq = (task_id, extra = {}) => send(st, "orchestrator", { type: "question", task_id, from: "dx-orch", to: "human", subject: `question ${task_id}`, body: { question: "?" }, ...extra });
+  const qOpen  = await oq("m-open");                                   // (a) no answer
+  const qPlain = await send(st, "orchestrator", q("m-plain", "orchestrator"));   // (a) asker = sender = orchestrator
+  const qAlias = await oq("m-alias");                                  // (b) answered on the alias
+  const qInbox = await oq("m-inbox");                                  // (c) answered on the manifest inbox
+  const qWork  = await send(st, "w1", q("m-worker", "w1"));            // (d) worker asker
+  const qNamed = await oq("m-named", { body: { question: "?", expected_reply_channel: `${MX}side` } });   // (e)
+  const qLoop  = await oq("m-loop");                                   // (f) only a loop wake note
+  const qLoop2 = await oq("m-loop2");                                  // (f) loop wake note, then a real answer
+  await send(alias, "human", { type: "note", task_id: "m-alias", from: "human", to: "dx-orch", subject: "answer on alias" });
+  await send(orch, "human", { type: "note", task_id: "m-inbox", from: "human", to: "dx-orch", subject: "answer" });
+  await send(orch, "human", { type: "note", task_id: "m-named", from: "human", subject: "wrong channel for a named reply" });
+  for (const t of ["m-worker", "m-loop", "m-loop2"])
+    await send(orch, "orchestration-loop", { type: "note", task_id: t, from: "orchestration-loop", to: "orchestrator", subject: `loop wake: question ${t}` });
+  await send(alias, "orchestration-loop", { type: "note", task_id: "m-loop", from: "orchestration-loop", subject: "loop wake on the alias" });
+  await send(orch, "human", { type: "note", task_id: "m-loop2", from: "human", to: "dx-orch", subject: "answer after the wake note" });
+  const r7 = JSON.parse((await call("open_questions", { prefix: MX })).text);
+  const by = new Map(r7.open.map(o => [o.id, o]));
+  const is = (id, ch, src) => by.get(id)?.expected_reply_channel === ch && by.get(id)?.reply_channel_source === src;
+  assert(is(qOpen, orch, "manifest"), "(a) orchestrator asker: reply channel is the manifest inbox, source 'manifest', though the alias has rows", JSON.stringify(by.get(qOpen)));
+  assert(is(qPlain, orch, "manifest"), "(a) asker = sender = orchestrator: manifest inbox", JSON.stringify(by.get(qPlain)));
+  assert(!by.has(qAlias), "(b) an answer on the stale alias '<ns><asker>' still closes it");
+  assert(!by.has(qInbox), "(c) an answer on the manifest inbox closes it");
+  assert(is(qWork, `${MX}w1`, "asker-inbox"), "(d) worker asker: reply channel stays <ns><worker>", JSON.stringify(by.get(qWork)));
+  assert(by.has(qWork), "(d) a loop wake note on <ns>orchestrator does not close a worker question");
+  assert(is(qNamed, `${MX}side`, "named"), "(e) named reply channel still wins over the manifest", JSON.stringify(by.get(qNamed)));
+  assert(by.has(qLoop), "(f) a loop wake note with the task_id (inbox or alias) does not close an orchestrator question");
+  assert(!by.has(qLoop2), "(f) a real answer after the loop wake note still closes it");
+  assert(r7.open_count === 5 && r7.answered_count === 3, `counts open=5 answered=3 (got ${r7.open_count}/${r7.answered_count})`);
+  await admin.callTool({ name: "delete_namespace", arguments: { ns: MNS, force: true, admin_token: process.env.ADMIN_SECRET || "" } }).catch(() => {});
+  await admin.close();
+}
+
+console.log("\n8. cb-2026-11-16-open-questions-stall: one scan of 300 questions over ~3600 rows (800-byte bodies) stays well under 1 s (own DB)");
+{
+  // The live broker stalled for minutes: scanOpenQuestions ran one json_each scan of every later namespace row
+  // per question (dx: 191 questions, ~3.3 s a call, called in loops). A child process gets its own module graph,
+  // so DB_PATH points lib/db.js at a temp file; it seeds, times one cold scan and prints the result.
+  const dir = mkdtempSync(join(tmpdir(), "toq-perf-"));
+  const root = new URL(".", import.meta.url).pathname;
+  const script = `
+    const { db } = await import(${JSON.stringify(root + "lib/db.js")});
+    const { scanOpenQuestions } = await import(${JSON.stringify(root + "lib/messages.js")});
+    const ins = db.prepare("INSERT INTO messages (channel, sender, content, created_at) VALUES (?, ?, ?, ?)");
+    const now = Date.now(), pad = "x".repeat(800);
+    const put = (ch, sender, obj) => Number(ins.run(ch, sender, JSON.stringify(obj), now).lastInsertRowid);
+    const filler = (i) => { for (let k = 0; k < 10; k++)
+      put(k % 2 ? "pf-status" : "pf-w" + (k % 10), "w" + (k % 10), { type: "status", task_id: "pf-f" + i + "-" + k, from: "w" + k, subject: "filler", body: { pad, n: [i, k] } }); };
+    const qs = [];
+    db.transaction(() => {
+      for (let i = 0; i < 300; i++) {
+        const w = "w" + (i % 10), task = "pf-t" + i;
+        qs.push({ id: put("pf-status", w, { type: "question", task_id: task, from: w, to: "orchestrator", subject: "q" + i, body: { question: "?" } }), i, w, task });
+        filler(i);
+      }
+      for (const q of qs) {
+        const k = q.i % 6;
+        if (k === 0) put("pf-" + q.w, "orchestrator", { type: "note", task_id: q.task, from: "orchestrator", to: q.w, subject: "answer on the inbox" });
+        if (k === 1) put("pf-side", "orchestrator", { type: "note", task_id: "pf-other", ref_id: q.id, subject: "ref_id answer" });
+        if (k === 2) put("pf-orchestrator", "human", { type: "note", task_id: "pf-other", body: { answers_to: [q.id, 1] } });
+        if (k === 3) put("pf-status", q.w, { type: "result", task_id: q.task, from: q.w, summary: "PASS — self" });
+        if (k === 4) put("pf-side", "human", { type: "answer", task_id: q.task, body: { text: "a" } });
+        if (k === 5) {   // decoys: the asker's own re-ping pointing at its id, a text mention, a non-answer elsewhere
+          put("pf-orchestrator", q.w, { type: "note", task_id: "pf-ping", body: { question_id: q.id } });
+          put("pf-side", "orchestrator", { type: "note", task_id: q.task, subject: "see #" + q.id });
+        }
+      }
+    })();
+    const rows = db.prepare("SELECT COUNT(*) AS n FROM messages").get().n;
+    const t = performance.now();
+    const r = scanOpenQuestions("pf-", undefined);
+    const ms = performance.now() - t;
+    console.log(JSON.stringify({ rows, ms, answered: r.answered, open: r.open.map(o => o.id),
+      expected: qs.filter(q => q.i % 6 === 5).map(q => q.id) }));
+    process.exit(0);`;
+  try {
+    const env = { ...process.env, DB_PATH: join(dir, "perf.db") };
+    delete env.BROKER_URL; delete env.PORT;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env, cwd: root, timeout: 120000 }).toString();
+    const res = JSON.parse(out.trim().split("\n").pop());
+    assert(res.rows > 3000 && res.open.length + res.answered === 300, `seeded 300 questions over ${res.rows} rows`);
+    assert(JSON.stringify(res.open) === JSON.stringify(res.expected), `the 50 unanswered (decoys only) questions stay open, the other 250 answered (open=${res.open.length} answered=${res.answered})`);
+    assert(res.ms < 1000, `scanOpenQuestions over 300 questions takes well under 1 s (${Math.round(res.ms)} ms)`);
+  } catch (e) {
+    assert(false, "perf scan child ran", String(e.stderr || e.message).slice(0, 400));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 await call("purge_channels_by_prefix", { prefix: P });
+await call("purge_channels_by_prefix", { prefix: MX });
 await call("purge_channels_by_prefix", { prefix: OTHER });
+await call("purge_channels_by_prefix", { prefix: DX });
 await client.close();
 console.log(`\n  passed: ${passed}   failed: ${failed}\n`);
 process.exit(failed ? 1 : 0);

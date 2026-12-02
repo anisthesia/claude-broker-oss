@@ -32,6 +32,7 @@
 import { spawn, spawnSync } from "child_process";
 import { mkdtempSync, writeFileSync, readdirSync, copyFileSync, chmodSync, rmSync, mkdirSync } from "fs";
 import { createHash } from "crypto";
+import Database from "better-sqlite3";
 import { startScratchBroker } from "./test-lib-broker.js";
 import "./test-lib/hermetic.js";
 import { tmpdir } from "os";
@@ -547,6 +548,49 @@ exit 0
   const ledAfter = await ledT();
   expect(!row(ledAfter, TT("wt1")) && !row(ledAfter, TT("wt2")), "trust ns: worker-sent type:task (with or without plan_required:false) creates no ledger row", [row(ledAfter, TT("wt1")), row(ledAfter, TT("wt2"))]);
   expect(JSON.stringify(row(ledAfter, TT("real"))) === before, "trust ns: a worker-sent task for an existing id changes no existing row", { before, after: row(ledAfter, TT("real")) });
+
+  // ── 9. pruned plans (core c6595b2): an approve past the prune horizon covers its pruned plan ──────────────
+  console.log("\n[9] plan pruned: approve older than the horizon, plan row gone");
+  // 9a. planVerdict unit, in a child process on an in-memory DB (importing lib/tools/sprint.js opens DB_PATH).
+  const now = Date.now(), cutoff = now - 48 * 3600_000;
+  const verdicts = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    const { planVerdict } = await import(${JSON.stringify(join(ROOT, "lib/tools/sprint.js"))});
+    const dec = (h) => ({ id: 9, sender: "orchestrator", decision: "approve", waiver: false, at: new Date(${now} - h * 3600e3).toISOString() });
+    const v = (h, planPrunedBefore) => planVerdict({ plan: null, decision: dec(h), author: "core", lastDispatchId: 1, planPrunedBefore });
+    console.log(JSON.stringify([v(49, ${cutoff}), v(1, ${cutoff}), v(49, null), v(49, undefined)]));
+    process.exit(0);`], { env: cleanEnv({ DB_PATH: ":memory:", DOTENV_CONFIG_PATH: "/dev/null" }), encoding: "utf8", cwd: ROOT });
+  let vv = null; try { vv = JSON.parse(verdicts.stdout.trim().split("\n").pop()); } catch {}
+  expect(vv?.[0]?.state === "approved" && vv[0].plan_pruned === true, "planVerdict: no plan + approve 49h old + cutoff 48h → approved (plan_pruned)", vv?.[0] ?? verdicts.stderr);
+  expect(vv?.[1]?.state === "planning" && !vv[1].plan_pruned, "planVerdict: no plan + approve 1h old → planning", vv?.[1]);
+  expect(vv?.[2]?.state === "planning" && vv?.[3]?.state === "planning", "planVerdict: no horizon (null / omitted) → planning", [vv?.[2], vv?.[3]]);
+
+  // 9b. integration: gated PASS stays done after its plan row is gone and the approve is past the horizon.
+  const NQ = `tz${TAG}`, SQ = `${NQ}-status`, QX = (x) => `${NQ}-${x}`;
+  r = await call(admin, "register_namespace", { manifest: JSON.stringify(manifest(NQ, { plan_gate: true })) });
+  expect(!r.isError, "gated namespace for the prune scenario registered", r.text);
+  const orchQ = await connect(`?role=orchestrator&ns=${NQ}`), coreQ = await connect(`?role=worker&ns=${NQ}&as=core`);
+  const ledQ = async () => JSON.parse((await call(admin, "get_task_ledger", { status_channel: SQ })).text);
+  r = await call(orchQ, "dispatch_task", { to: "core", task_id: QX("p1"), subject: "gate p1", body: "b", scope: "medium", ...full });
+  expect(!r.isError, "p1: medium task dispatched", r.text);
+  await call(coreQ, "post_plan", { task_id: QX("p1"), approach: "a", steps: ["s"], files: {} });
+  r = await call(orchQ, "decide_plan", { task_id: QX("p1"), decision: "approve", to: "core" });
+  expect(!r.isError, "p1: plan approved", r.text);
+  r = await call(coreQ, "post_result", { task_id: QX("p1"), summary: "PASS — gated and approved" });
+  expect(!r.isError && row(await ledQ(), QX("p1"))?.state === "done", "p1: gated PASS is done while the plan exists", r.text);
+  // Simulate the 48h auto-prune on the scratch DB: the plan row is deleted, the approve (inbox, 30d) is 49h old.
+  const sdb = new Database(join(dir, "broker.db"));
+  const delPlan = sdb.prepare(`DELETE FROM messages WHERE channel = ? AND json_extract(content, '$.type') = 'plan' AND json_extract(content, '$.task_id') = ?`).run(SQ, QX("p1"));
+  const oldDecision = sdb.prepare(`UPDATE messages SET created_at = created_at - ? WHERE channel LIKE ? AND json_extract(content, '$.type') = 'plan-decision' AND json_extract(content, '$.task_id') = ?`)
+    .run(49 * 3600_000, `${NQ}-%`, QX("p1"));
+  sdb.close();
+  expect(delPlan.changes === 1 && oldDecision.changes === 1, "prune simulated: 1 plan row deleted, 1 approve backdated 49h", { delPlan, oldDecision });
+  const p1 = row(await ledQ(), QX("p1"));
+  expect(p1?.state === "done" && !p1.plan_unapproved, "p1: PASS stays done after its plan row is gone and the approve is past the horizon", p1);
+  // A new PASS with no plan and no approve is still refused by the ledger.
+  await call(orchQ, "dispatch_task", { to: "core", task_id: QX("p2"), subject: "gate p2", body: "b", scope: "medium", ...full });
+  await send(SQ, "core", { type: "result", task_id: QX("p2"), from: "core", to: "boss", subject: "gate p2", summary: "PASS — no plan, no approve" });
+  const p2 = row(await ledQ(), QX("p2"));
+  expect(p2?.state === "failed" && p2.plan_unapproved === true, "p2: a new PASS with no plan and no approve is still failed/plan_unapproved", p2);
 }
 
 main()

@@ -13,26 +13,40 @@
 //      service does not re-post the watcher's wake, a stale or unreadable lock is taken over
 //   S7 under the strict cb-* schemas (setup-schemas-cb.js): the to=human question, the loop's wake note and the
 //      human's answer note are all accepted
+//   S8 a --headless watcher (watchdog-launched orchestrator) preempts a live service while it runs, but leaves no
+//      ORCHESTRATE_PREEMPT_HOLD_MS hold: with a 10-min hold the service still takes the namespace back on its next tick
+//   S9 --service never exits 0: SIGTERM -> 143 with the lock released and a timestamped log line; watch mode still exits 0
+//   S10 a service whose broker goes away backs off (wait doubles, capped by ORCHESTRATE_MAX_BACKOFF_MS) and logs
+//      'tick ok again' once the broker is back (broker behind an in-test TCP proxy that is closed and reopened)
+//   S11 silent-down: a dead-pid preempt keeps the service in standby; a message on <ns>-orchestrator past
+//      ORCHESTRATE_SILENT_ALERT_MS posts exactly one note from orchestration-loop, not repeated within the repeat window
+//   S12 standby takeover (core 0aaef5d, ORCHESTRATE_TAKEOVER_MS): a live holder with no lock stamp while a result waits on <ns>-status
+//       loses the namespace to the standby service (takeover log line, never signalled); S13 a holder that stamps every tick keeps it
+//       (and loses it once it stops); S14 a stale holder with nothing decision-class waiting keeps it until a result lands
+//   S15 two standbys racing for one stale lock: exactly one takeover; S16 a holder that lost its lock does not act or save state
+//       (service: back to standby; watcher: exit 2); S17 stale code: orchestrate.mjs changed on disk after start -> one note on
+//       <ns>-orchestrator, not repeated (runs a scratch copy of orchestrate.mjs with the 10-min check interval shortened to 1 s)
 //   plus the lock race (8 real processes x 12 rounds per scenario: stale / dead-guard / live holder, core e8bd6c3), and pure checks of notifyEnv / planActions / answerEnvelope / parseArgs / the lock helpers / notify retries.
 import { spawn, spawnSync } from "child_process";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, statSync, chmodSync, rmSync, readdirSync, mkdirSync } from "fs";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, statSync, chmodSync, rmSync, readdirSync, mkdirSync, symlinkSync, utimesSync, realpathSync } from "fs";
 import { startScratchBroker } from "./test-lib-broker.js";
 import "./test-lib/hermetic.js";
 import { tmpdir } from "os";
+import net from "net";
 import { dirname, join } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
   connectBroker, initState, tick, setLogger, planActions, parseArgs, answerEnvelope, notifyEnv, NOTIFY_ATTEMPTS,
-  lockPathFor, preemptPathFor, acquireLock, releaseLock, preemptActive, optedIn, LOOP_SENDER,
+  lockPathFor, preemptPathFor, acquireLock, releaseLock, preemptActive, optedIn, LOOP_SENDER, touchLock,
 } from "./runner/orchestrate.mjs";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const TAG = Date.now().toString(36);
 const SECRET = `orch-svc-${process.pid}-${TAG}`;
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-const NS = Object.fromEntries(["a", "b", "c", "d", "e", "f", "g"].map(k => [k, `os${TAG}${k}`]));
+const NS = Object.fromEntries(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r"].map(k => [k, `os${TAG}${k}`]));
 const ALL_NS = [...Object.values(NS), "cb"];
 
 let passed = 0, failed = 0;
@@ -94,8 +108,18 @@ async function regNs(ns) {
 // ── loop processes ────────────────────────────────────────────────────────────
 const handles = [];
 const envFor = (extra = {}) => ({ BROKER_URL: BASE, BROKER_SECRET: SECRET, ORCHESTRATION_LOOP_NAMESPACES: ALL_NS.join(","), ORCHESTRATE_PREEMPT_HOLD_MS: "2500", ...extra });
-function spawnLoop(args, extra = {}) {
-  const p = spawn(process.execPath, [join(ROOT, "runner", "orchestrate.mjs"), ...args], { env: cleanEnv(envFor(extra)), cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+// ORCH_SRC runs another orchestrate.mjs (the mutation check uses a copy with tryTakeover disabled); a copy is written next to a
+// node_modules symlink so its imports resolve.
+function scratchOrch(d, src) {
+  mkdirSync(join(d, "runner"), { recursive: true });
+  const f = join(d, "runner", "orchestrate.mjs");
+  writeFileSync(f, src);
+  if (!existsSync(join(d, "node_modules"))) symlinkSync(join(ROOT, "node_modules"), join(d, "node_modules"));
+  return realpathSync(f);   // the script runs main() only when argv[1] equals its realpath (macOS tmpdir is a symlink)
+}
+const ORCH_BIN = process.env.ORCH_SRC ? scratchOrch(join(dir, "orch-src"), readFileSync(process.env.ORCH_SRC, "utf8")) : join(ROOT, "runner", "orchestrate.mjs");
+function spawnLoop(args, extra = {}, bin = ORCH_BIN) {
+  const p = spawn(process.execPath, [bin, ...args], { env: cleanEnv(envFor(extra)), cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
   const h = { p, out: "", err: "", code: undefined };
   p.stdout.on("data", d => { h.out += d; }); p.stderr.on("data", d => { h.err += d; });
   h.exited = new Promise(r => p.once("exit", (c) => { h.code = c; r(c); }));
@@ -260,7 +284,7 @@ async function s5() {
   const sh = join(ROOT, "runner", "orchestrator-service.sh");
   const plist = spawnSync("/bin/bash", [sh, "plist", "cb"], { encoding: "utf8", env: cleanEnv() });
   expect(plist.status === 0 && /<string>com\.claude\.broker\.orchestrate\.cb<\/string>/.test(plist.stdout) && /<string>run<\/string>\s*<string>cb<\/string>/.test(plist.stdout)
-    && /not installed/.test(plist.stderr) && /SuccessfulExit/.test(plist.stdout), "S5: orchestrator-service.sh plist prints a launchd plist for the ns and says it is not installed", plist);
+    && /not installed/.test(plist.stderr) && plist.stdout.includes("<key>KeepAlive</key><true/>"), "S5: orchestrator-service.sh plist prints a launchd plist for the ns (<key>KeepAlive</key><true/>: relaunch after any exit) and says it is not installed", plist);
   const usage = spawnSync("/bin/bash", [sh, "run", "Bad_NS!"], { encoding: "utf8", env: cleanEnv() });
   expect(usage.status === 2, "S5: orchestrator-service.sh with an invalid namespace exits 2 before reading any .env", usage);
   void d;
@@ -326,6 +350,104 @@ async function s6() {
   expect(!existsSync(lock), "S6e: the lock is released at exit");
 }
 
+// ── S8 ────────────────────────────────────────────────────────────────────────
+async function s8() {
+  const ns = NS.h, d = scenarioDir("s8"), state = join(d, "state.json");
+  const lock = lockPathFor(state, ns), preempt = preemptPathFor(lock);
+  const LONG = { ORCHESTRATE_PREEMPT_HOLD_MS: String(10 * 60_000) };
+  await regNs(ns);
+  const svc = spawnLoop(svcArgs(ns, d), LONG);
+  expect(await until(() => readJson(lock)?.mode === "service" && readJson(lock)?.pid === svc.p.pid), "S8: service holds the lock", svc.err);
+  const w = spawnLoop(watchArgs(ns, d, ["--headless"]), LONG);
+  expect(await until(() => readJson(lock)?.mode === "watch" && readJson(lock)?.pid === w.p.pid, 25_000), "S8: a headless watcher still preempts the live service", { lock: readJson(lock), err: w.err });
+  const pre = readJson(preempt);
+  expect(pre?.pid === w.p.pid && pre?.headless === true, "S8: the headless watcher's preempt marker is {pid, headless: true}", pre);
+  expect(await until(() => /headless watcher claimed/.test(svc.err)) && svc.alive(), "S8: the service stood down, logging 'headless watcher claimed'", svc.err);
+  const q = await question(ns, { from: "core", to: "orchestrator", task_id: `${ns}-t1`, subject: "headless wake" });
+  const c = await Promise.race([w.exited, sleep(20_000).then(() => "timeout")]);
+  expect(c === 0 && w.wakes().some(x => x.id === q), "S8: the headless watcher exits 0 on its wake", { c, out: w.out, err: w.err });
+  const rel = readJson(preempt);
+  expect(rel?.pid === null && rel?.headless === true && !isNaN(Date.parse(rel?.released_at)), "S8: on exit the marker is {pid: null, released_at, headless: true}", rel);
+  const t0 = Date.now();
+  expect(await until(() => readJson(lock)?.mode === "service" && readJson(lock)?.pid === svc.p.pid, 10_000), "S8: with a 10-min ORCHESTRATE_PREEMPT_HOLD_MS the service takes the namespace back within seconds (no hold after a headless watcher)", { ms: Date.now() - t0, lock: readJson(lock), err: svc.err });
+  await sleep(2500);
+  expect((await loopNotes(ns, `${ns}-t1`)).length === 1, "S8: the resumed service did not re-post the headless watcher's wake");
+  await svc.stop();
+  rmSync(preempt, { force: true });
+}
+
+// ── S9 ────────────────────────────────────────────────────────────────────────
+async function s9() {
+  const ns = NS.i, d = scenarioDir("s9"), state = join(d, "state.json"), lock = lockPathFor(state, ns);
+  await regNs(ns);
+  const svc = spawnLoop(svcArgs(ns, d));
+  expect(await until(() => readJson(lock)?.pid === svc.p.pid && readJson(lock)?.mode === "service"), "S9: service holds the lock", svc.err);
+  svc.p.kill("SIGTERM");
+  const c = await Promise.race([svc.exited, sleep(10_000).then(() => "timeout")]);
+  expect(c === 143, "S9: --service exits 143 (128+SIGTERM), never 0, so launchd relaunches it", { c, err: svc.err });
+  expect(!existsSync(lock), "S9: the service's SIGTERM released the lock");
+  expect(/\d{4}-\d\d-\d\dT[\d:.]+Z service \S+ pid \d+ got SIGTERM: lock released, exit 143/.test(svc.err), "S9: an ISO-timestamped 'got SIGTERM ... exit 143' line was logged", svc.err);
+  // watch mode keeps exit 0 on a signal
+  const w = spawnLoop(watchArgs(ns, d));
+  expect(await until(() => readJson(lock)?.pid === w.p.pid && readJson(lock)?.mode === "watch"), "S9: watcher holds the lock", w.err);
+  w.p.kill("SIGTERM");
+  const cw = await Promise.race([w.exited, sleep(10_000).then(() => "timeout")]);
+  expect(cw === 0 && !existsSync(lock), "S9: watch mode still exits 0 on SIGTERM and releases the lock", { cw, err: w.err });
+}
+
+// ── S10 ───────────────────────────────────────────────────────────────────────
+// The service talks to the scratch broker through a TCP proxy this test can close (every connection destroyed) and reopen.
+async function s10() {
+  const ns = NS.j, d = scenarioDir("s10"), state = join(d, "state.json"), lock = lockPathFor(state, ns);
+  await regNs(ns);
+  const target = new URL(BASE), conns = new Set();
+  const mk = () => net.createServer(c => {
+    const u = net.connect(Number(target.port), target.hostname); conns.add(c); conns.add(u);
+    c.pipe(u); u.pipe(c);
+    for (const x of [c, u]) { x.on("error", () => {}); x.on("close", () => { conns.delete(x); c.destroy(); u.destroy(); }); }
+  });
+  let proxy = mk(); await new Promise(r => proxy.listen(0, "127.0.0.1", r));
+  const port = proxy.address().port;
+  const svc = spawnLoop(svcArgs(ns, d), { BROKER_URL: `http://127.0.0.1:${port}`, ORCHESTRATE_MAX_BACKOFF_MS: "2000" });
+  expect(await until(() => readJson(lock)?.pid === svc.p.pid && readJson(lock)?.mode === "service" && existsSync(state)), "S10: service runs through the proxy", svc.err);
+  await new Promise(r => { proxy.close(r); for (const c of conns) c.destroy(); });
+  const waits = () => [...svc.err.matchAll(/tick skipped: .*?next tick in (\d+)ms/g)].map(m => Number(m[1]));
+  expect(await until(() => waits().length >= 3, 120_000), "S10: transient tick failures are skipped, not fatal", svc.err.slice(-1500));
+  const w = waits();
+  expect(w[0] === 1000 && w[1] === 2000 && w.slice(1).every(x => x === 2000), "S10: the wait grows (1000, 2000) and is capped at ORCHESTRATE_MAX_BACKOFF_MS", w);
+  expect(/next tick in 2000ms \(2 in a row\)/.test(svc.err) && svc.alive(), "S10: the log counts failures in a row and the service stays alive", svc.err.slice(-1500));
+  proxy = mk(); await new Promise((res, rej) => { proxy.once("error", rej); proxy.listen(port, "127.0.0.1", res); });
+  expect(await until(() => /tick ok again after \d+ transient failure/.test(svc.err), 60_000), "S10: a later successful tick logs 'tick ok again after N transient failure(s)'", svc.err.slice(-1500));
+  const n = waits().length;
+  await sleep(3500);
+  expect(waits().length === n && svc.alive(), "S10: no further skipped ticks after recovery", svc.err.slice(-800));
+  await svc.stop();
+  proxy.close(); for (const c of conns) c.destroy();
+}
+
+// ── S11 ───────────────────────────────────────────────────────────────────────
+async function s11() {
+  const ns = NS.k, d = scenarioDir("s11"), state = join(d, "state.json"), lock = lockPathFor(state, ns), preempt = preemptPathFor(lock);
+  await regNs(ns);
+  const dead = spawnSync(process.execPath, ["-e", "0"]).pid;
+  // a watcher that died without releasing: dead pid, interactive, claimed just now -> the hold keeps the service in standby
+  mkdirSync(dirname(preempt), { recursive: true });
+  writeFileSync(preempt, JSON.stringify({ pid: dead, at: new Date().toISOString(), headless: false }) + "\n");
+  const svc = spawnLoop(svcArgs(ns, d), { ORCHESTRATE_PREEMPT_HOLD_MS: String(10 * 60_000), ORCHESTRATE_SILENT_ALERT_MS: "8000" });
+  expect(await until(() => /service standby/.test(svc.err)), "S11: the service stands by behind the dead watcher's hold", svc.err);
+  await sleep(4000);   // the first standby tick records the <ns>-orchestrator baseline. Post inside (baseline, threshold): the first check past ORCHESTRATE_SILENT_ALERT_MS (8s) is the only one for 60s, so a message posted before the baseline tick (late under load 20+) is not news and one posted after that check is never alerted
+  const quiet = (await loopNotes(ns, `${ns}-orchestration-loop`)).length;
+  await post(`${ns}-orchestrator`, "core", { type: "task", task_id: `${ns}-x1`, from: "core", to: "orchestrator", subject: "unread", body: "x" });
+  expect(await until(async () => (await loopNotes(ns, `${ns}-orchestration-loop`)).length === quiet + 1, 30_000), "S11: a message past the threshold posts one note from orchestration-loop", { err: svc.err });
+  const notes = await loopNotes(ns, `${ns}-orchestration-loop`);
+  expect(notes.length === 1 && notes[0].content.type === "note" && notes[0].content.to === "orchestrator" && /orchestration loop down \d+m with unread messages/.test(notes[0].content.subject), "S11: the note is a type:note to the orchestrator naming the gap", notes);
+  expect(/silent-down alert: no orchestration loop has run for/.test(svc.err), "S11: the alert is logged", svc.err);
+  await post(`${ns}-orchestrator`, "core", { type: "task", task_id: `${ns}-x2`, from: "core", to: "orchestrator", subject: "unread 2", body: "y" });
+  await sleep(4000);
+  expect((await loopNotes(ns, `${ns}-orchestration-loop`)).length === 1 && (svc.err.match(/silent-down alert:/g) || []).length === 1, "S11: not repeated within the repeat window (once per episode)", { err: svc.err });
+  await svc.stop();
+}
+
 // ── S7 ────────────────────────────────────────────────────────────────────────
 async function s7() {
   const ns = "cb", d = scenarioDir("s7");
@@ -359,6 +481,137 @@ async function s7() {
   await sleep(2500);
   expect(nt.runs().length === 1 && svc.alive(), "S7: notified once in total, service still running");
   await svc.stop();
+}
+
+// ── S12-S17: standby takeover, preempted holder, stale code (core 0aaef5d) ────
+// The "holder" is a real live process (sleep) whose lock stamp the test controls; ORCHESTRATE_TAKEOVER_MS is small.
+function liveHolder() {
+  const p = spawn("sleep", ["300"], { stdio: "ignore" });
+  const h = { p, alive: () => p.exitCode === null && !p.signalCode };
+  handles.push(h);
+  return h;
+}
+const hourAgo = () => new Date(Date.now() - 3600_000).toISOString();
+const writeLock = (file, o) => writeFileSync(file, JSON.stringify(o) + "\n", { mode: 0o600 });
+const resultOn = (ns, id) => post(`${ns}-status`, "core", { type: "result", task_id: `${ns}-${id}`, from: "core", to: "orchestrator", subject: "done", summary: "PASS — done" });
+const takeoverRe = (ns, pid, mode) => new RegExp(`service takeover for ${ns}: holder pid ${pid} \\(${mode}\\) made no progress for (\\d+) min while #(\\d+) \\(result\\) waits; taking over \\(ORCHESTRATE_TAKEOVER_MS=\\d+\\)`);
+
+async function s12() {
+  const ns = NS.l, d = scenarioDir("s12"), state = join(d, "state.json"), lock = lockPathFor(state, ns), preempt = preemptPathFor(lock);
+  await regNs(ns);
+  const holder = liveHolder();
+  writeLock(lock, { pid: holder.p.pid, mode: "watch", at: hourAgo(), tick_at: hourAgo(), seen_id: 0 });
+  const rid = await resultOn(ns, "t1");
+  const svc = spawnLoop(svcArgs(ns, d), { ORCHESTRATE_TAKEOVER_MS: "2000" });
+  expect(await until(() => readJson(lock)?.pid === svc.p.pid && readJson(lock)?.mode === "service", 25_000), "S12: a live holder with no stamp for ORCHESTRATE_TAKEOVER_MS while a result waits loses the lock to the standby service", { lock: readJson(lock), err: svc.err });
+  const m = takeoverRe(ns, holder.p.pid, "watch").exec(svc.err);
+  expect(!!m && Number(m[1]) >= 59 && Number(m[2]) === rid, "S12: the takeover log line names the holder pid and mode, the minutes without progress (~60) and the waiting result id", svc.err);
+  expect(holder.alive(), "S12: the holder is never signalled (still alive)");
+  const pre = readJson(preempt);
+  expect(pre?.pid === null && pre?.headless === true && pre?.superseded_by === svc.p.pid && pre?.superseded_pid === holder.p.pid, "S12: the preempt file records {pid null, headless, superseded_by, superseded_pid}", pre);
+  expect(svc.alive() && await until(() => existsSync(state), 10_000), "S12: the service runs as holder (alive, state saved)", svc.err);
+}
+
+async function s13() {
+  const ns = NS.m, d = scenarioDir("s13"), state = join(d, "state.json"), lock = lockPathFor(state, ns);
+  await regNs(ns);
+  const holder = liveHolder();
+  writeLock(lock, { pid: holder.p.pid, mode: "watch", at: new Date().toISOString(), tick_at: new Date().toISOString(), seen_id: 0 });
+  await resultOn(ns, "t1");
+  // the holder stamps from before the service starts (a slow start under load must not look like a stall)
+  let stamped = true;
+  const stamper = setInterval(() => { try { stamped = touchLock(lock, { seen_id: 0 }, holder.p.pid) && stamped; } catch { stamped = false; } }, 400);
+  const svc = spawnLoop(svcArgs(ns, d), { ORCHESTRATE_TAKEOVER_MS: "3000" });
+  expect(await until(() => /service standby/.test(svc.err), 20_000), "S13: the service stands by behind the live holder", svc.err);
+  await sleep(8000);   // well past 2 x ORCHESTRATE_TAKEOVER_MS with a result waiting the whole time
+  expect(stamped && readJson(lock)?.pid === holder.p.pid && !/service takeover/.test(svc.err), "S13: a holder that stamps every tick is never taken over, although a result waits", { stamped, lock: readJson(lock), err: svc.err });
+  clearInterval(stamper);
+  expect(await until(() => readJson(lock)?.pid === svc.p.pid && /service takeover/.test(svc.err), 20_000), "S13: once the holder stops stamping, the standby takes the lock after ORCHESTRATE_TAKEOVER_MS", { lock: readJson(lock), err: svc.err });
+}
+
+async function s14() {
+  const ns = NS.n, d = scenarioDir("s14"), state = join(d, "state.json"), lock = lockPathFor(state, ns);
+  await regNs(ns);
+  const holder = liveHolder();
+  writeLock(lock, { pid: holder.p.pid, mode: "watch", at: hourAgo(), tick_at: hourAgo() });   // an older holder: no seen_id
+  await post(`${ns}-status`, "core", { type: "status", task_id: `${ns}-t0`, from: "core", to: "orchestrator", subject: "working", body: "going" });
+  const svc = spawnLoop(svcArgs(ns, d), { ORCHESTRATE_TAKEOVER_MS: "1500" });
+  expect(await until(() => /service standby/.test(svc.err), 15_000), "S14: the service stands by behind the stale holder", svc.err);
+  await sleep(5000);   // stale for 60 min, takeover threshold 1.5 s, several ticks
+  expect(readJson(lock)?.pid === holder.p.pid && !/service takeover/.test(svc.err), "S14: a stale holder with only a status message waiting (nothing decision-class) keeps the lock", { lock: readJson(lock), err: svc.err });
+  const rid = await resultOn(ns, "t1");
+  expect(await until(() => readJson(lock)?.pid === svc.p.pid, 20_000), "S14: a result landing after the stall was first seen triggers the takeover", { lock: readJson(lock), err: svc.err });
+  const m = takeoverRe(ns, holder.p.pid, "watch").exec(svc.err);
+  expect(!!m && Number(m[2]) === rid, "S14: the log names that result (#id)", svc.err);
+}
+
+async function s15() {
+  const ns = NS.o, d = scenarioDir("s15"), state = join(d, "state.json"), lock = lockPathFor(state, ns);
+  await regNs(ns);
+  const holder = liveHolder();
+  writeLock(lock, { pid: holder.p.pid, mode: "watch", at: hourAgo(), tick_at: hourAgo(), seen_id: 0 });
+  await resultOn(ns, "t1");
+  const a = spawnLoop(svcArgs(ns, d), { ORCHESTRATE_TAKEOVER_MS: "2000" }), b = spawnLoop(svcArgs(ns, d), { ORCHESTRATE_TAKEOVER_MS: "2000" });
+  expect(await until(() => [a.p.pid, b.p.pid].includes(readJson(lock)?.pid), 25_000), "S15: one of two racing standbys takes the stale lock", { lock: readJson(lock), a: a.err, b: b.err });
+  await sleep(4000);   // the loser keeps checking: the winner stamps every tick, so it never takes over in turn
+  const won = readJson(lock)?.pid === a.p.pid ? a : b, lost = won === a ? b : a;
+  const count = (a.err.match(/service takeover for/g) || []).length + (b.err.match(/service takeover for/g) || []).length;
+  expect(count === 1 && /service takeover for/.test(won.err) && !/service takeover for/.test(lost.err), "S15: exactly one takeover line in total, in the winner's log", { a: a.err, b: b.err });
+  expect(readJson(lock)?.pid === won.p.pid && lost.alive() && /service standby/.test(lost.err), "S15: the loser stays alive in standby and the winner keeps the lock", { lock: readJson(lock), lost: lost.err });
+}
+
+async function s16() {
+  // a. a service whose lock was taken over stops acting and saving state, and goes back to standby
+  const ns = NS.p, d = scenarioDir("s16a"), state = join(d, "state.json"), lock = lockPathFor(state, ns);
+  await regNs(ns);
+  const svc = spawnLoop(svcArgs(ns, d));
+  expect(await until(() => readJson(lock)?.pid === svc.p.pid && existsSync(state), 20_000), "S16a: the service holds the lock and has saved state", svc.err);
+  const holder = liveHolder();
+  const before = readFileSync(state, "utf8");
+  writeLock(lock, { pid: holder.p.pid, mode: "watch", at: new Date().toISOString() });   // another loop takes the lock over
+  expect(await until(() => new RegExp(`lost ${ns} to pid ${holder.p.pid} \\(watch\\): back to standby without acting`).test(svc.err), 15_000), "S16a: the service logs 'lost <ns> to pid P (mode): back to standby without acting'", svc.err);
+  const q = await question(ns, { from: "core", to: "orchestrator", task_id: `${ns}-t1`, subject: "which one?" });
+  await sleep(4500);
+  expect(svc.alive() && svc.wakes().length === 0 && (await loopNotes(ns, `${ns}-t1`)).length === 0, `S16a: the preempted service stays alive but does not act: no wake, no wake note for question #${q}`, { out: svc.out, err: svc.err });
+  expect(readFileSync(state, "utf8") === before && readJson(lock)?.pid === holder.p.pid, "S16a: it saved no state and left the new holder's lock alone", { lock: readJson(lock) });
+
+  // b. a watcher whose lock was taken over exits 2
+  const ns2 = NS.q, d2 = scenarioDir("s16b"), state2 = join(d2, "state.json"), lock2 = lockPathFor(state2, ns2);
+  await regNs(ns2);
+  const w = spawnLoop(watchArgs(ns2, d2));
+  expect(await until(() => readJson(lock2)?.pid === w.p.pid && readJson(lock2)?.mode === "watch", 20_000), "S16b: the watcher holds the lock", w.err);
+  const h2 = liveHolder();
+  // The watcher stamps its own lock by rename; a plain write can lose to that, so retry until ours is the file on disk.
+  for (let i = 0; i < 10 && readJson(lock2)?.pid !== h2.p.pid; i++) {
+    writeLock(lock2, { pid: h2.p.pid, mode: "service", at: new Date().toISOString() });
+    await sleep(100);
+  }
+  const code = await Promise.race([w.exited, sleep(15_000).then(() => "timeout")]);
+  expect(code === 2 && new RegExp(`lost ${ns2} to pid ${h2.p.pid} \\(service\\): exiting without acting`).test(w.err) && /was taken over by pid/.test(w.err), "S16b: a preempted watcher logs 'lost … exiting without acting' and exits 2", { code, err: w.err });
+  expect(w.wakes().length === 0 && readJson(lock2)?.pid === h2.p.pid, "S16b: it printed no wake and left the new holder's lock alone", { out: w.out, lock: readJson(lock2) });
+}
+
+async function s17() {
+  const ns = NS.r, d = scenarioDir("s17"), state = join(d, "state.json"), lock = lockPathFor(state, ns);
+  await regNs(ns);
+  const src = readFileSync(join(ROOT, "runner", "orchestrate.mjs"), "utf8");
+  const want = "Date.now() - codeCheckedAt < 10 * 60_000";
+  if (!src.includes(want)) throw new Error("orchestrate.mjs: the stale-code check interval moved — update s17()");
+  const copy = scratchOrch(join(dir, "s17-copy"), src.replace(want, "Date.now() - codeCheckedAt < 1000"));
+  const svc = spawnLoop(svcArgs(ns, d), {}, copy);
+  expect(await until(() => readJson(lock)?.pid === svc.p.pid, 20_000), "S17: the service (scratch copy of orchestrate.mjs) holds the lock", svc.err);
+  await sleep(3000);   // several checks with the file unchanged
+  expect((await loopNotes(ns, `${ns}-orchestration-loop`)).length === 0 && !/stale code/.test(svc.err), "S17: no note while orchestrate.mjs is unchanged on disk", { err: svc.err });
+  const t = new Date(Date.now() - 3600_000);
+  utimesSync(copy, t, t);   // the file "changed" after the service loaded it
+  expect(await until(async () => (await loopNotes(ns, `${ns}-orchestration-loop`)).length >= 1, 20_000), "S17: once the file's mtime changed, a note lands on <ns>-orchestrator", svc.err);
+  const notes = await loopNotes(ns, `${ns}-orchestration-loop`), n = notes[0]?.content || {};
+  expect(n.type === "note" && n.to === "orchestrator" && /stale code/.test(n.subject || "") && String(n.body).includes(`com.claude.broker.orchestrate.${ns}`) && String(n.body).includes(`pid ${svc.p.pid}`),
+    "S17: the note (from orchestration-loop) says the service runs stale code and names the launchd label to restart and the pid", n);
+  expect(/stale code: service pid \d+ for /.test(svc.err), "S17: the same text is in the service log", svc.err);
+  await sleep(3500);   // 3+ further checks
+  const again = (await loopNotes(ns, `${ns}-orchestration-loop`)).length;
+  expect(again === 1 && (svc.err.match(/stale code:/g) || []).length === 1 && svc.alive(), "S17: not repeated on the next checks (one note, one log line), the service keeps running", { notes: again, err: svc.err });
 }
 
 // ── pure ──────────────────────────────────────────────────────────────────────
@@ -400,6 +653,8 @@ async function pure(broker) {
   expect(/sender name/.test(bad(["--ns", "cb", "--answer", "1", "--text", "t", "--answer-from", "bad name"])), "parseArgs: --answer-from must be a sender name");
   const ok = parseArgs(["--ns", "cb", "--service", "--lock", "/tmp/x.lock"]);
   expect(ok.service === true && ok.lock === "/tmp/x.lock" && parseArgs(["--ns", "cb"]).service === false && parseArgs(["--ns", "cb"]).answerFrom === "human", "parseArgs: --service / --lock parsed; defaults off / human");
+  expect(parseArgs(["--ns", "cb", "--headless"]).headless === true && parseArgs(["--ns", "cb"]).headless === false, "parseArgs: --headless parsed; default off");
+  expect(/not --service/.test(bad(["--ns", "cb", "--service", "--headless"])), "parseArgs: --headless with --service is refused");
   expect(optedIn("cb", { ORCHESTRATION_LOOP_NAMESPACES: " dx , cb" }) && !optedIn("cb", { ORCHESTRATION_LOOP_NAMESPACES: "cbx" }) && !optedIn("cb", {}), "optedIn: comma list, exact match, empty = off");
 
   // lock helpers
@@ -428,6 +683,14 @@ async function pure(broker) {
   expect(preemptActive(pf, 5000, now + 4000) && !preemptActive(pf, 5000, now + 6000), "preemptActive: after exit, active for the hold time only");
   writeFileSync(pf, JSON.stringify({ pid: deadPid, at: new Date(now).toISOString() }));
   expect(preemptActive(pf, 5000, now + 1000) && !preemptActive(pf, 5000, now + 9000), "preemptActive: a dead watcher pid counts from its 'at' for the hold time");
+  writeFileSync(pf, JSON.stringify({ pid: process.pid, at: new Date(now).toISOString(), headless: true }));
+  expect(preemptActive(pf, 5000, now + 10 * 60_000), "preemptActive: a live headless watcher pid is active (it still preempts while it runs)");
+  writeFileSync(pf, JSON.stringify({ pid: null, released_at: new Date(now).toISOString(), headless: true }));
+  expect(!preemptActive(pf, 30 * 60_000, now + 1), "preemptActive: a released headless marker gets no hold (service resumes next tick)");
+  writeFileSync(pf, JSON.stringify({ pid: deadPid, at: new Date(now).toISOString(), headless: true }));
+  expect(!preemptActive(pf, 30 * 60_000, now + 1), "preemptActive: a dead headless watcher pid gets no hold");
+  writeFileSync(pf, JSON.stringify({ pid: null, released_at: new Date(now).toISOString(), headless: false }));
+  expect(preemptActive(pf, 30 * 60_000, now + 60_000), "preemptActive: headless:false keeps the interactive hold");
   rmSync(pf, { force: true });
   expect(!preemptActive(pf, 5000) && !preemptActive(join(ld, "none.preempt"), 5000), "preemptActive: no file = not active");
 
@@ -470,6 +733,16 @@ const r = acquireLock(file, "service");
 process.stdout.write(JSON.stringify({ pid: process.pid, ok: r.ok, holder: r.holder?.pid ?? null }) + "\\n");
 process.stdin.resume();
 `;
+const RACE_TAKEOVER_CHILD = `
+import { readSync, readFileSync } from "node:fs";
+const { takeOverLock } = await import(process.argv[1]);
+const file = process.argv[2], raw = readFileSync(file, "utf8");
+process.stdout.write("ready\\n");
+readSync(0, Buffer.alloc(1));
+const ok = takeOverLock(file, raw, "service");
+process.stdout.write(JSON.stringify({ pid: process.pid, ok, holder: null }) + "\\n");
+process.stdin.resume();
+`;
 async function raceRound(scenario, n, rd) {
   const { createHash } = await import("crypto");
   mkdirSync(rd, { recursive: true });
@@ -477,10 +750,11 @@ async function raceRound(scenario, n, rd) {
   const dead = spawnSync(process.execPath, ["-e", "0"]).pid;
   const staleRaw = JSON.stringify({ pid: dead, mode: "service", at: "2026-01-01T00:00:00.000Z" }) + "\n";
   if (scenario === "live") writeFileSync(file, JSON.stringify({ pid: process.pid, mode: "service", at: new Date().toISOString() }) + "\n");
+  else if (scenario === "takeover") writeFileSync(file, JSON.stringify({ pid: process.pid, mode: "watch", at: new Date().toISOString(), tick_at: "2026-01-01T00:00:00.000Z" }) + "\n");
   else writeFileSync(file, staleRaw);
   if (scenario === "dead-guard") writeFileSync(`${file}.takeover.${createHash("sha1").update(staleRaw).digest("hex").slice(0, 16)}`, JSON.stringify({ pid: dead, at: "x" }) + "\n");
   const kids = Array.from({ length: n }, () => {
-    const p = spawn(process.execPath, ["--input-type=module", "-e", RACE_CHILD, pathToFileURL(join(ROOT, "runner", "orchestrate.mjs")).href, file], { stdio: ["pipe", "pipe", "pipe"] });
+    const p = spawn(process.execPath, ["--input-type=module", "-e", scenario === "takeover" ? RACE_TAKEOVER_CHILD : RACE_CHILD, pathToFileURL(join(ROOT, "runner", "orchestrate.mjs")).href, file], { stdio: ["pipe", "pipe", "pipe"] });
     const k = { p, buf: "", err: "" };
     k.ready = new Promise(res => { k.onReady = res; });
     k.done = new Promise(res => { k.onDone = res; });
@@ -505,16 +779,16 @@ async function raceRound(scenario, n, rd) {
 async function lockRace() {
   console.log("\nlock race: concurrent acquirers against one lock (real processes)");
   const N = 8, ROUNDS = 12;
-  for (const scenario of ["stale", "dead-guard", "live"]) {
+  for (const scenario of ["stale", "dead-guard", "live", "takeover"]) {
     const bad = [];
     for (let i = 0; i < ROUNDS; i++) {
       const r = await raceRound(scenario, N, join(scenarioDir(`race-${scenario}`), `r${i}`));
       const want = scenario === "live" ? 0 : 1;
       const lockOk = scenario === "live" ? r.lockPid === r.livePid : (r.winnerPid !== null && r.lockPid === r.winnerPid);
-      const losersOk = r.loserHolders.every(h => h === r.lockPid);
+      const losersOk = scenario === "takeover" || r.loserHolders.every(h => h === r.lockPid);
       if (r.winners !== want || r.errors.length || !lockOk || !losersOk || r.leftovers.length) bad.push({ round: i, ...r });
     }
-    const label = { stale: "a stale (dead-pid) lock", "dead-guard": "a stale lock with a dead process's takeover guard on it", live: "a lock held by a live process" }[scenario];
+    const label = { stale: "a stale (dead-pid) lock", "dead-guard": "a stale lock with a dead process's takeover guard on it", takeover: "a live holder's no-progress lock (takeOverLock, every racer read the same content)", live: "a lock held by a live process" }[scenario];
     expect(bad.length === 0, scenario === "live"
       ? `lock race: ${N} acquirers x ${ROUNDS} rounds against ${label}: nobody wins, the lock is untouched, no stray files`
       : `lock race: ${N} acquirers x ${ROUNDS} rounds against ${label}: exactly one winner, the lock names it, losers see it as holder, no stray files`, bad.slice(0, 2));
@@ -533,8 +807,8 @@ async function main() {
 
   await pure(broker);
   await lockRace();
-  console.log("\nscenarios S1-S7 (loop processes, run side by side)");
-  const results = await Promise.allSettled([s1(), s2(), s3(), s4(), s5(), s6(), s7()]);
+  console.log("\nscenarios S1-S17 (loop processes, run side by side)");
+  const results = await Promise.allSettled([s1(), s2(), s3(), s4(), s5(), s6(), s7(), s8(), s9(), s10(), s11(), s12(), s13(), s14(), s15(), s16(), s17()]);
   results.forEach((r, i) => { if (r.status === "rejected") { failed++; process.exitCode = 1; console.error(`  ✗ S${i + 1} threw: ${r.reason?.stack || r.reason}`); } });
   await broker.close();
 }

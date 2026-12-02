@@ -222,6 +222,10 @@ already there never wake. Open questions and undecided plans wake regardless of 
 An interactive orchestrator runs it through `runner/orchestrator-watch.sh <ns> [flags]` (Bash
 `run_in_background`). That script sources the broker `.env` and `~/.config/claude-broker/orchestrator.token`,
 uses `VERIFY_NODE_BIN`, defaults to `--wake-idle` and logs stderr to `~/.claude-broker/orchestrate-<ns>.log`.
+Run from a watchdog-launched (headless) session, detected by `WATCHDOG_NAMESPACE` in the inherited environment
+(read before `.env` is sourced, so `.env` cannot fake it), it passes `--headless`: the watch preempts a running
+service only while it lives and leaves no `ORCHESTRATE_PREEMPT_HOLD_MS` hold behind, so the service resumes on its
+next tick. `ORCHESTRATE_WATCH_HEADLESS=1` or `=0` forces the choice either way.
 
 Tests: `node test-orchestration-loop.js` (own scratch broker on a free port, stub `WATCHDOG_BIN`);
 `--wake-idle` is in `node test-orchestrator-rotation.js`.

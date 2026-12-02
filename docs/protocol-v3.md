@@ -408,15 +408,21 @@ inbox only through its `task_id` field equal to the question's, or `ref_id` equa
 (number or string). There is no substring match: a dispatch of `cb-x-fix-tests` does not answer a
 question on `cb-x-fix`, and a text mention of the task_id in `summary` or `subject` answers nothing.
 The scan elsewhere in the namespace is unchanged (`ref_id` = the question's id, or `type: answer` with
-the same `task_id`). A plain-text (non-JSON) row on an inbox or status channel is skipped by
+the same `task_id`). The asker's own message never closes its question: an orchestrator relaying a human's
+chat answer to a question it asked itself, as its own `type: note` with `question_id` / `ref_id` / `answers_to`, leaves that question open — use
+`type: answer` with the question's `task_id`, or `runner/orchestrator-service.sh answer` (sender `human`). A plain-text (non-JSON) row on an inbox or status channel is skipped by
 `open_questions` and `get_task_ledger`; it no longer raises `malformed JSON`.
 
-**Re-dispatch reopens a ledger row** (`test-ledger-redispatch.js`). When a `task_id` is dispatched again,
-a `type: result`, `type: status` / `handoff` or `type: question` posted after the first dispatch and
-before the newest one belongs to an earlier round and is ignored: the row is `pending` again with
-`result_id`, `summary` and `completed_at` null, and no `last_status` or `open_question`. `worker` is the
-newest dispatch's `to`, `dispatch_count` counts every dispatch, `dispatch_id` and `dispatched_at` stay the
-first dispatch's. Anything posted after the newest dispatch counts as usual. A result that only predates the
+**Re-dispatch reopens a ledger row only after a FAIL/SKIP result or failed verification**
+(`test-ledger-redispatch.js`, core 5f4af88). To redo a task whose result was PASS, dispatch it under a
+new `task_id`: re-dispatching the same id after a PASS result (verification not failed) is a re-ping and
+the row stays `done` with that result. When a `task_id` whose latest result is FAIL/SKIP or failed
+verification is dispatched again, that result, and any `type: status` / `handoff` or `type: question`
+posted after the first dispatch and before the newest one, belongs to an earlier round and is ignored: the
+row is `pending` again with `result_id`, `summary` and `completed_at` null, and no `last_status` or
+`open_question`. There is no reopen marker. `worker` is the newest dispatch's `to`, `dispatch_count` counts
+every dispatch, `dispatch_id` and `dispatched_at` stay the first dispatch's, and `last_dispatch_id` is the
+newest dispatch's id (the watchdog's follow-up rewind replays an open row from it). Anything posted after the newest dispatch counts as usual. A result that only predates the
 first dispatch is not an earlier round and still counts. An approved plan still carries over.
 
 **Reply retention.** Auto-prune keeps a reply as long as the question it closes: rows of a type in
@@ -726,6 +732,21 @@ handoff_notes or exits 0 resets the streak. Rate-limited sessions have their own
 (`WATCHDOG_RATE_LIMIT_CAP`, default 6; ceiling of the doubling backoff `WATCHDOG_RATE_LIMIT_MAX_S`, default
 300): one question per streak (`reason: "rate-limit-cap"`), retries continue, and they never feed the
 relaunch cap.
+
+**Usage-limit reset** (`WATCHDOG_RATE_LIMIT_RESET`, default 1; 0 = off). When the rate-limit error names when the
+account's usage limit lifts (`You've hit your 5-hour limit · resets 1:20am (UTC)`, `resets Dec 5, 3pm`),
+the watchdog waits until that time plus `WATCHDOG_RATE_LIMIT_RESET_PAD_S` (default 30) and a random
+0..`WATCHDOG_RATE_LIMIT_RESET_JITTER_S` (default 120) instead of relaunching every `WATCHDOG_RATE_LIMIT_MAX_S`.
+While it waits it posts an `idle-polling` heartbeat with `context.backoff` `{reason: "usage-limit", resume_at}`
+every `WATCHDOG_IDLE_HEARTBEAT_S`; the `<ns>-rate-limits` event carries the whole wait as `backoff_s`. A reset no
+later than the normal backoff, or none named (a plain 429 or 529), keeps the doubling backoff. The weekly and
+per-model wordings (`hit your weekly limit`, `hit your Opus limit`) count as rate limits too.
+
+**Wake settle** (`WATCHDOG_WAKE_SETTLE_S`, default 0 = off; workers-config entry `"wake_settle_s": <0..3600>`).
+Inbox work that lands while the watchdog is idle waits up to that many seconds for more before the session
+launches, so a burst of worker results wakes an orchestrator once instead of once per message. Work already
+pending when a session ends, a follow-up or rotation start, and the first pass after the watchdog starts launch at
+once; patrols do not start while a wake is settling.
 
 **Done-idle** (`WATCHDOG_DONE_GRACE_S`, default 120; 0 = off). A session that has posted a result, plan or
 question, whose worker has no `pending | planning | in-progress | handoff` task left in the ledger
@@ -1430,6 +1451,16 @@ target inbox channel. For example, cb requires `scope` and `acceptance_criteria`
 counts as missing. A requirement on another role does not apply. A namespace that requires nothing keeps
 today's behaviour: the task is sent, and the reply warns about missing `context`, `scope`, `files`,
 `checks` or `acceptance_criteria`.
+
+A required `from` is judged on the envelope as built, so the default (connection identity, else the manifest's
+orchestrator) satisfies it; dv requires `from` on `dv-reviewer` only, which is why a reviewer dispatch used to fail
+where a qa one passed. A target inbox with a registered v2 schema wins over the manifest, and a pre-v3 one (the
+live `dv-reviewer`: `additionalProperties: false`, `body` an object) is met by shaping the envelope: a JSON-string
+`body` is parsed to the object, top-level keys the schema does not list (`scope`, `constraints`,
+`acceptance_criteria`, `background`, `refs`, `result_template`, `plan_required`) are dropped and named in the reply
+(`Dropped scope, constraints (not in the dv-reviewer v2 schema …)`), and a body that is still not an object is
+refused before anything is posted: `body: the dv-reviewer inbox's v2 schema needs an object {base, head, checklist}
+(required: base, head, checklist), got string`. A reviewer task's `body` is `{base, head, checklist[]}`.
 
 ## Orchestration loop
 

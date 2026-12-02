@@ -138,6 +138,8 @@ For any task that writes code:
 
 1. Run the test suite before committing: `node run-tests.js` (Node 20; it starts its own scratch
    broker on a free port and scrubs the watchdog env, so it never touches the live broker)
+   **in the foreground** (Bash timeout up to 600000). A headless session exits when its turn ends:
+   never background the suite and end the turn to await it — the task is left uncommitted.
 2. Stage **only your files**: `git add server.js` (NEVER `git add .` or `git add -A`)
 3. Commit:
    ```bash

@@ -1,27 +1,136 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "claude-broker cb-orchestrator-inbox envelope",
-  "description": "Messages sent into the infra-orchestrator inbox — escalations, questions, and notes from workers.",
+  "description": "Messages sent into the infra-orchestrator inbox — escalations, questions, and notes from workers, plus broker-feedback (bug/issue/suggestion) from any namespace's sessions.",
   "type": "object",
-  "required": ["type", "task_id", "from", "to", "subject"],
+  "required": [
+    "type",
+    "task_id",
+    "from",
+    "to",
+    "subject"
+  ],
   "properties": {
     "type": {
-      "enum": ["question", "note", "status"]
+      "enum": [
+        "question",
+        "note",
+        "status",
+        "broker-feedback"
+      ]
     },
-    "task_id": { "type": "string", "minLength": 3 },
+    "task_id": {
+      "type": "string",
+      "minLength": 3
+    },
     "from": {
       "type": "string",
       "minLength": 1,
-      "description": "Sending worker: 'core' or 'protocol-qa'."
+      "description": "Sending session: 'core' or 'protocol-qa' for cb, or any other namespace's session name (e.g. 'dx-api') on broker-feedback."
     },
     "to": {
       "type": "string",
       "minLength": 1,
       "description": "Should be 'orchestrator' or 'infra-orch'."
     },
-    "subject": { "type": "string", "minLength": 3 },
+    "subject": {
+      "type": "string",
+      "minLength": 3
+    },
     "body": {},
-    "refs": { "type": "array" }
+    "refs": {
+      "type": "array"
+    }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "broker-feedback"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "body"
+        ],
+        "properties": {
+          "subject": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 120
+          },
+          "body": {
+            "type": "object",
+            "required": [
+              "kind",
+              "ns",
+              "details"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "bug",
+                  "issue",
+                  "suggestion"
+                ]
+              },
+              "ns": {
+                "type": "string",
+                "minLength": 1
+              },
+              "details": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              "severity": {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              },
+              "tool": {
+                "type": "string",
+                "minLength": 1
+              },
+              "endpoint": {
+                "type": "string",
+                "minLength": 1
+              },
+              "evidence": {
+                "type": "string",
+                "maxLength": 2000
+              },
+              "workaround": {
+                "type": "string"
+              }
+            },
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "bug"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            "then": {
+              "required": [
+                "severity"
+              ]
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  ]
 }

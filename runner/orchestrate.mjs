@@ -6,7 +6,7 @@
 //                               [--max-starts-per-hour 3] [--start-cooldown-ms 120000]
 //                               [--model <worker>=<id>]... [--reviewer reviewer] [--since-id <id>]
 //                               [--sender orchestrator] [--review-head <ref>] [--review-base main] [--force-ns]
-//                               [--wake-idle] [--service] [--lock <file>]
+//                               [--wake-idle] [--service] [--headless] [--lock <file>]
 //   node runner/orchestrate.mjs --ns <ns> --answer <question_id> --text "<answer>" [--answer-from human]
 //
 // Each tick reads the broker (get_task_ledger, open_questions, <ns>-held, GET /workers), computes the
@@ -24,10 +24,12 @@
 //            task goes to <ns>-<reviewer> — only with an explicit --review-head (or ORCHESTRATION_LOOP_REVIEW_HEAD):
 //            without one the loop wakes the orchestrator with "ready for review" and dispatches nothing
 //   wake     a decision only the orchestrator can take: an open question, a plan awaiting decision, a
-//            FAIL/BLOCK (or harness-failed) result, an APPROVE/ADVISE/PASS on a sprint-close review (merge
-//            approval; never FAIL, BLOCK or SKIP, never a non-review task), a start backoff, a release the broker rejected, a held-task refused, a sprint ready
+//            FAIL/BLOCK (or harness-failed) result, an APPROVE/ADVISE/PASS on a sprint-close review or on any
+//            per-branch review the --reviewer posted ('…-review-<worker>-<sha>'; merge approval; never FAIL, BLOCK or SKIP, never
+//            another worker's task, whatever its task_id), a start backoff, a release the broker rejected, a held-task refused, a sprint ready
 //            for review with no review head; with --wake-idle also a worker that went idle (every task it was
-//            given this sprint has a done/skipped result, nothing parked for it) while the sprint is still open:
+//            given this sprint has a done/skipped/failed result, its newest not failed — that one already woke —
+//            nothing parked for it) while some task of the sprint is still open:
 //            the point where the orchestrator hands it the next task. A PASS on any other task never wakes
 // A wake is written to stdout as one JSON line, posted as a type:note to <ns>-orchestrator, recorded in
 // the state file (never surfaced twice), and the loop exits 0: the orchestrator's background shell
@@ -37,6 +39,15 @@
 // Service mode (--service, runner/orchestrator-service.sh): the loop does not exit on a wake. Each wake is
 // still posted once as a note on <ns>-orchestrator (the headless orchestrator's inbox, so its watchdog
 // launches it) and recorded in the state file; the loop keeps ticking.
+// A service never exits 0 (cb-2026-11-15-loop-silent-exit; its plist sets KeepAlive true, and an older plist with
+// KeepAlive {SuccessfulExit: false} relaunches only a non-zero exit): SIGTERM/SIGINT/SIGHUP release the lock and
+// exit 128+signo (143/130/129), and an event loop that drains while the loop is pending, or a main() that returns,
+// exits 1. Each such exit logs an ISO-timestamped line. A tick that still fails transiently after the per-call
+// retries backs off intervalMs·2^(n-1), capped at ORCHESTRATE_MAX_BACKOFF_MS (default 5 min), reset on success.
+// Silent-down alert: in standby, when no live loop holds the namespace (no live watcher pid, no live lock holder),
+// it has been so for ORCHESTRATE_SILENT_ALERT_MS (default 15 min), and <ns>-orchestrator's max id grew since, the
+// service logs it and posts one type:note from orchestration-loop to <ns>-orchestrator (which also wakes a
+// headless orchestrator): once per down episode, at most once per ORCHESTRATE_SILENT_ALERT_REPEAT_MS (default 1h).
 //
 // Human gate: an open type:question with to === "human" runs ORCHESTRATION_NOTIFY_CMD (an executable path,
 // unset = no notification) once per question, via execFile with argv [ns, task_id, subject (≤120 chars),
@@ -53,14 +64,27 @@
 // a dead pid is stale and taken over under a per-holder guard, so racing loops yield one winner). A watch run that finds a live service writes orchestrate-<ns>.preempt and waits
 // for the service to release; the service stands down while the watcher lives and for
 // ORCHESTRATE_PREEMPT_HOLD_MS (default 30 min) after it last exited, so an interactive orchestrator that
-// re-arms after acting keeps the namespace. A second watcher is refused (exit 2); a second service waits.
+// re-arms after acting keeps the namespace. A --headless watch run (a watchdog-launched orchestrator session
+// arming the watcher itself; orchestrator-watch.sh passes it) preempts only while it lives: its marker carries
+// headless:true and gets no post-exit hold, so the service resumes on its next tick. A second watcher is
+// refused (exit 2); a second service waits.
+// Progress, not just a pid: the holder stamps tick_at (+ seen_id, the newest result/plan/question id its tick
+// evaluated) into its lock after every tick and every completed broker call (≤ once per 15s). A standby service
+// whose live holder has not stamped for ORCHESTRATE_TAKEOVER_MS (default 20 min) while a type result/question/plan
+// newer than seen_id sits on <ns>-status takes the lock over (content-checked under the holder's guard, one
+// winner), marks the preempt released and logs "service takeover for <ns>: holder pid P (mode) made no progress
+// for N min while #ID (type) waits; taking over". It never signals the holder. Every loop re-checks the lock
+// before each action and before saving state; one that lost it logs "lost <ns> to pid P" and stops: a watcher
+// exits 2, a service returns to standby. A holder that keeps ticking is never taken over, wake or no wake.
+// Stale code: a service whose orchestrate.mjs changed on disk since it started logs it and posts one note to
+// <ns>-orchestrator naming the launchd label to restart (checked every 10 min; it never restarts itself).
 //
 // Opt-in: refuses (exit 2) unless --ns is listed in ORCHESTRATION_LOOP_NAMESPACES or --force-ns is given.
 // Broker: BROKER_URL (base URL, a trailing /mcp is accepted) + BROKER_SECRET (else SHARED_SECRET).
 // ORCHESTRATOR_TOKEN, when set, is sent as X-Orchestrator-Token so a broker that reserves the
 // orchestrator sender (ORCHESTRATOR_TRUST_NAMESPACES) accepts the loop's releases and reviews.
 // State: --state, default ~/.claude-broker/orchestrate-<ns>.json (mode 600).
-import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, chmodSync, openSync, closeSync, writeSync, unlinkSync, linkSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, chmodSync, openSync, closeSync, writeSync, unlinkSync, linkSync, statSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
@@ -72,6 +96,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 export const LOOP_SENDER = "orchestration-loop";
 const OPEN_STATES = new Set(["pending", "in-progress", "handoff", "planning"]);
 const FINISHED_OK = new Set(["done", "skipped"]);
+const FINISHED_ANY = new Set(["done", "skipped", "failed"]);
 const HOUR = 3600_000;
 const HELD_PAGE = 100, HELD_PAGES = 10;
 export const NOTIFY_ATTEMPTS = 3;
@@ -81,6 +106,10 @@ const DEFAULT_CHECKLIST = ["Secrets", "File ownership", "Test coverage", "No for
 // advisories)", "PASS — …"), as a whole word. FAIL/BLOCK wake as a result instead; SKIP never wakes.
 export const MERGE_APPROVAL_RE = /^(APPROVE|ADVISE|PASS)\b/;
 export const isReviewTask =(taskId) => /-review-sprint-close(-\d+)?$/.test(taskId || "");
+// A per-branch review: '<ns>-<date>-review-<worker>-<sha>' (dx), the reviewer's verdict on one worker's head.
+export const isBranchReviewTask = (taskId) => /-review-[a-z0-9][a-z0-9-]*-[0-9a-f]{7,40}$/.test(taskId || "");
+// A ledger row whose result the reviewer posted (the ledger's worker is the inbox suffix, e.g. 'reviewer' for dx-reviewer).
+export const isReviewerRow = (r, cfg) => !!r?.worker && (r.worker === (cfg.reviewer || "reviewer") || r.worker === `${cfg.ns}-${cfg.reviewer || "reviewer"}`);
 // depends_on entries are 'task_id' or the documented 'task_id:worker' (task ids never contain ':').
 export const depTaskId = (d) => String(d).split(":")[0];
 const clip = (s, n) => (s = String(s ?? "")).length > n ? s.slice(0, n - 1) + "…" : s;
@@ -131,7 +160,7 @@ export async function withRetry(fn, { attempts = 4, baseMs = 1000, onRetry = asy
 // Every call has an explicit timeout (ORCHESTRATE_CALL_TIMEOUT_MS, default 120s; the SDK default is 60s)
 // and is retried on a transient error; before a retry the MCP client is rebuilt, so a dropped
 // connection or a restarted broker is re-established. Loop state lives in the caller, not here.
-export async function connectBroker({ url, secret, orchestratorToken, callTimeoutMs, retry = {} }) {
+export async function connectBroker({ url, secret, orchestratorToken, callTimeoutMs, retry = {}, onCall = () => {} }) {
   const base = brokerBase(url);
   const headers = { ...(secret ? { Authorization: `Bearer ${secret}` } : {}), ...(orchestratorToken ? { "X-Orchestrator-Token": orchestratorToken } : {}) };
   const contacted = new Set([new URL(base).origin]);
@@ -148,6 +177,7 @@ export async function connectBroker({ url, secret, orchestratorToken, callTimeou
     const r = await client.callTool({ name, arguments: args }, undefined, { timeout });
     const text = r.content?.[0]?.text ?? "";
     if (r.isError) { const e = new Error(`${name}: ${text}`); e.toolError = true; throw e; }
+    onCall(name);
     return text;
   }, { ...retry, label: name, onRetry: reconnect });
   const json = async (name, args) => JSON.parse(await call(name, args));
@@ -157,6 +187,7 @@ export async function connectBroker({ url, secret, orchestratorToken, callTimeou
       body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeout),
     });
     const data = await res.json().catch(() => ({}));
+    onCall(`${method} ${path}`);
     return { status: res.status, data };
   }, { ...retry, label: `${method} ${path}` });
   return {
@@ -179,6 +210,21 @@ export async function connectBroker({ url, secret, orchestratorToken, callTimeou
         since = rows[rows.length - 1].id;
       }
       return out;
+    },
+    // broker-feedback reports on <ns>-orchestrator (other namespaces' bug/issue/suggestion reports), one page.
+    // since_id 0 (cold start) returns the newest page, which only sets the baseline (planActions).
+    readFeedback: async (ns, since_id) => parseRows(await call("read_messages", {
+      channel: `${ns}-orchestrator`, filter_type: "broker-feedback", limit: HELD_PAGE, ...(since_id > 0 ? { since_id } : {}),
+    })),
+    // The oldest decision-class message (type result, question or plan) on <ns>-status after since_id, or null:
+    // one filtered page of 1 per type, no long poll. Used only by a standby service deciding on a takeover.
+    firstDecision: async (ns, since_id) => {
+      let first = null;
+      for (const type of ["result", "question", "plan"]) {
+        const [m] = parseRows(await call("read_messages", { channel: `${ns}-status`, filter_type: type, limit: 1, since_id: Math.max(1, since_id) }));
+        if (m && (!first || m.id < first.id)) first = { id: m.id, type };
+      }
+      return first;
     },
     send: async (channel, sender, content) => {
       const text = await call("send_message", { channel, sender, content: JSON.stringify(content) });
@@ -206,9 +252,24 @@ export function parseRows(text) {
 
 export const defaultStatePath = (ns) => join(homedir(), ".claude-broker", `orchestrate-${ns}.json`);
 
+// Wake classes whose decision is immutable once the result lands (task_id, worker, summary), each with its own
+// baseline in state.wake_baselines. A class a state file has not evaluated yet is 'pending': its first tick
+// baselines it to the newest result it sees and wakes on none of them, so adding a class never replays history
+// (dx: ~117 stale merge-approval wakes from a result_baseline that no sprint-close review ever advanced).
+// 'result' is the high-water mark for FAIL/BLOCK/failed result wakes: a row at or below it never wakes again, even
+// if the ledger re-derives it failed later (dx 11-22: #258320 then #241122, days-old merged PASS rows flipped by the
+// plan prune) — except a harness FAIL (verification_failed) on a result completed within ORCHESTRATE_LATE_VERIFY_MS.
+export const WAKE_CLASSES = ["merge_sprint", "merge_branch", "result"];
+// The verifier grades a result after it lands: its FAIL may arrive after the result baseline moved past the row.
+export const LATE_VERIFY_MS = () => Number(process.env.ORCHESTRATE_LATE_VERIFY_MS ?? 6 * 3600_000);
+
 export function loadState(file) {
   if (!file || !existsSync(file)) return null;
-  return JSON.parse(readFileSync(file, "utf8"));
+  const state = JSON.parse(readFileSync(file, "utf8"));
+  const known = new Set(state.wake_classes || []);
+  for (const cls of WAKE_CLASSES) if (!known.has(cls)) (state.wake_baselines ||= {})[cls] = "pending";
+  state.wake_classes = [...WAKE_CLASSES];
+  return state;
 }
 
 export function saveState(file, state) {
@@ -222,13 +283,16 @@ export function saveState(file, state) {
 // First run: the sprint marker is the latest sprint-close review dispatch (tasks before it belong to a
 // reviewed sprint), and results already on the status channel never wake. --since-id overrides both.
 export async function initState(broker, ns, sinceId) {
-  const state = { ns, sprint_marker: 0, last_review: null, result_baseline: 0, held_seen: 0, held: {}, surfaced: [], starts: {}, released: [], reviews: [] };
-  if (sinceId != null) { state.sprint_marker = sinceId; state.result_baseline = sinceId; return state; }
+  // feedback_seen null: the first tick baselines it to the newest broker-feedback without waking.
+  const state = { ns, sprint_marker: 0, last_review: null, result_baseline: 0, held_seen: 0, feedback_seen: null, held: {}, surfaced: [], starts: {}, released: [], reviews: [] };
+  const classBaselines = (id) => { state.wake_classes = [...WAKE_CLASSES]; state.wake_baselines = Object.fromEntries(WAKE_CLASSES.map(c => [c, id])); };
+  if (sinceId != null) { state.sprint_marker = sinceId; state.result_baseline = sinceId; state.feedback_seen = sinceId; classBaselines(sinceId); return state; }
   const full = await broker.ledger(ns, 0);
   for (const t of full.tasks) if (isReviewTask(t.task_id) && t.dispatch_id != null && t.dispatch_id > state.sprint_marker) {
     state.sprint_marker = t.dispatch_id; state.last_review = t.task_id;
   }
   state.result_baseline = await broker.maxId(`${ns}-status`);
+  classBaselines(state.result_baseline);
   return state;
 }
 
@@ -237,11 +301,12 @@ export async function initState(broker, ns, sinceId) {
 // The ledger window starts at the sprint marker; a held task may depend on one finished in an earlier
 // sprint, so dependencies missing from the window are resolved against the whole ledger (depRows).
 export async function snapshot(broker, ns, state) {
-  const [ledger, questions, workers, held] = await Promise.all([
+  const [ledger, questions, workers, held, feedback] = await Promise.all([
     broker.ledger(ns, Math.max(0, (state.sprint_marker || 0) - 1)),
     broker.openQuestions(ns),
     broker.workers(),
     broker.readHeld(ns, state.held_seen || 0),
+    broker.readFeedback ? broker.readFeedback(ns, state.feedback_seen || 0) : [],
   ]);
   const inWindow = new Set((ledger.tasks || []).map(r => r.task_id));
   const tasks = [...Object.values(state.held || {}).map(h => h.task), ...held.map(m => m.content?.body?.task)];
@@ -249,7 +314,7 @@ export async function snapshot(broker, ns, state) {
   for (const t of tasks) for (const d of Array.isArray(t?.depends_on) ? t.depends_on : []) if (!inWindow.has(depTaskId(d))) missing.add(depTaskId(d));
   const depRows = {};
   if (missing.size) for (const r of (await broker.ledger(ns, 0)).tasks || []) if (missing.has(r.task_id)) depRows[r.task_id] = r;
-  return { now: Date.now(), ledger, questions: questions.open || [], workers: workers.filter(w => w.ns === ns), held, depRows };
+  return { now: Date.now(), ledger, questions: questions.open || [], workers: workers.filter(w => w.ns === ns), held, feedback, depRows };
 }
 
 // The ledger names a worker by the task's `to` (or the inbox suffix); the config by its entry name.
@@ -294,12 +359,13 @@ export function planActions(snap, state, cfg) {
   const surfaced = new Set(state.surfaced || []);
   const actions = [];
   // Human gate: a question to "human" notifies the user (once per question, see applyActions); in service
-  // mode it is never a wake. Wake notes go to <ns>-orchestrator, so one naming the task_id of a human
-  // question answered there would close it: those notes carry the loop's task_id (note_task_id).
+  // mode it is never a wake. Wake notes go to <ns>-orchestrator, so one naming the task_id of any open
+  // question answered there would close it — a human question, or one asked by an orchestrator under a
+  // renamed sender, whatever its target: those notes carry the loop's task_id (note_task_id).
   const humanTasks = new Set();
   for (const q of snap.questions) {
-    if (q.to !== "human") continue;
     if (q.task_id && (q.expected_reply_channel ?? `${ns}-orchestrator`) === `${ns}-orchestrator`) humanTasks.add(q.task_id);
+    if (q.to !== "human") continue;
     const key = `human:${q.id}`;
     if (!surfaced.has(key)) actions.push({ kind: "notify", key, question_id: q.id, task_id: q.task_id ?? null,
                                            args: [ns, q.task_id ?? "", clip(String(q.subject ?? "").replace(/[\u0000-\u001f\u007f]+/g, " "), 120), String(q.id)] });
@@ -343,35 +409,84 @@ export function planActions(snap, state, cfg) {
     wake: "question", id: q.id, task_id: q.task_id ?? null, channel: q.channel ?? null,
     line: `question #${q.id} from ${q.from} on ${q.task_id ?? "(no task)"}: ${clip(q.subject, 100)}`,
   });
+  // Broker-feedback bug reports wake once per message id; issue/suggestion never wake (read at turn start).
+  // Nothing wakes until feedback_seen has a baseline (first tick, or a state file from an older loop).
+  if (state.feedback_seen != null) for (const m of snap.feedback || []) {
+    const c = m.content, b = c?.body;
+    if (c?.type !== "broker-feedback" || !(m.id > state.feedback_seen) || b?.kind !== "bug") continue;
+    // The manifest is warn-only and the sender may be cross-namespace: every field in the line is untrusted.
+    const oneLine = (v, n) => clip(String(v).replace(/[\u0000-\u001f\u007f]+/g, " "), n);
+    const from = oneLine(typeof c.from === "string" && c.from ? c.from : m.sender, 32);
+    const severity = typeof b.severity === "string" && b.severity ? oneLine(b.severity, 32) : null;
+    const subject = oneLine(c.subject ?? c.summary ?? "(no subject)", 120);
+    wake(`feedback:${m.id}`, {
+      wake: "broker-feedback", id: m.id, from, ns: typeof b.ns === "string" ? b.ns : null, severity, task_id: null,
+      channel: `${ns}-orchestrator`, line: `bug from ${from}${severity ? ` (${severity})` : ""}: ${subject}`,
+    });
+  }
   for (const p of snap.ledger.plans_awaiting_decision || []) wake(`plan:${p.id}`, {
     wake: "plan", id: p.id, task_id: p.task_id, channel: p.channel,
     line: `plan #${p.id} from ${p.from} on ${p.task_id} awaits decide_plan`,
   });
+  // Per-class merge baselines: a state without wake_baselines (raw/old) uses result_baseline; 'pending' (a class
+  // new to this file, see loadState) takes the newest result in this snapshot and wakes on nothing at or below it.
+  const maxResult = rows.reduce((m, r) => (r.result_id != null && r.result_id > m ? r.result_id : m), state.result_baseline || 0);
+  const classBase = {};
+  for (const cls of WAKE_CLASSES) {
+    const b = state.wake_baselines?.[cls];
+    classBase[cls] = b === "pending" ? maxResult : (typeof b === "number" ? b : (state.result_baseline || 0));
+  }
+  // Each class advances to the newest result evaluated, but never past a merge wake that is not surfaced yet
+  // (its notify may fail and must be re-planned next tick). This keeps a namespace without '-review-sprint-close'
+  // from carrying an ever-older merge baseline, and makes merge wakes immune to the surfaced trim.
+  const nextBase = Object.fromEntries(WAKE_CLASSES.map(c => [c, Math.max(classBase[c], maxResult)]));
   for (const r of rows) {
-    if (r.result_id == null || r.result_id <= (state.result_baseline || 0)) continue;
+    if (r.result_id == null) continue;
     const s = r.summary || "";
-    if (r.state === "failed" || /^(FAIL|BLOCK)/.test(s)) wake(`result:${r.result_id}`, {
+    const mergeCls = MERGE_APPROVAL_RE.test(s) && !(r.state === "failed" || /^(FAIL|BLOCK)/.test(s))
+      ? (isReviewTask(r.task_id) ? "merge_sprint" : (isReviewerRow(r, cfg) && isBranchReviewTask(r.task_id) ? "merge_branch" : null)) : null;
+    if (mergeCls) {
+      if (r.result_id <= classBase[mergeCls]) continue;
+      if (!surfaced.has(`merge:${r.result_id}`)) nextBase[mergeCls] = Math.min(nextBase[mergeCls], r.result_id - 1);
+    } else if (r.result_id <= (state.result_baseline || 0)) continue;
+    const failedRow = r.state === "failed" || /^(FAIL|BLOCK)/.test(s);
+    if (!mergeCls && failedRow) {
+      if (r.result_id <= classBase.result) {
+        const done = r.completed_at ? Date.parse(r.completed_at) : NaN;
+        if (!(r.verification_failed?.length && snap.now - done <= LATE_VERIFY_MS())) continue;
+      } else if (!surfaced.has(`result:${r.result_id}`)) nextBase.result = Math.min(nextBase.result, r.result_id - 1);
+    }
+    if (failedRow) wake(`result:${r.result_id}`, {
       wake: "result", id: r.result_id, task_id: r.task_id, channel: `${ns}-status`,
       line: `result #${r.result_id} on ${r.task_id} from ${r.worker}: ${clip(s, 140)}${r.verification_failed ? ` (harness failed: ${r.verification_failed.join(", ")})` : ""}`,
     });
-    else if (isReviewTask(r.task_id) && MERGE_APPROVAL_RE.test(s)) wake(`merge:${r.result_id}`, {
+    // A per-branch review (dx dispatches '<ns>-<date>-review-<worker>-<sha>', never '-review-sprint-close') is a
+    // merge decision too, but only when the reviewer itself posted it: a '-review-' task_id alone is not enough
+    // (a writer's cb-…-review-advisories), and neither is the reviewer alone (its PASS on any other task stays plain).
+    else if (mergeCls) wake(`merge:${r.result_id}`, {
       wake: "merge-approval", id: r.result_id, task_id: r.task_id, channel: `${ns}-status`,
-      line: `sprint-close review ${r.task_id} ${s.split(/\s/)[0]}: merge needs your approval — ${clip(s, 120)}`,
+      line: `${isReviewTask(r.task_id) ? "sprint-close review" : "review"} ${r.task_id} ${s.split(/\s/)[0]}: merge needs your approval — ${clip(s, 120)}`,
     });
   }
 
   // Idle workers (--wake-idle): one wake per worker per latest result, never while the whole sprint is finished
   // (ready-for-review / the review dispatch below covers that) and never for a worker with a parked task.
   if (cfg.wakeIdle) {
+    // A 'failed' row is finished too (it already woke as a result): a namespace that never dispatches a
+    // '-review-sprint-close' task keeps sprint_marker 0, so its window is the whole history, and one old failed
+    // (often harness-failed PASS) row per worker used to keep every worker from ever going idle (dx, 2026-11-16).
     const windowRows = rows.filter(r => r.dispatch_id != null && r.dispatch_id > (state.sprint_marker || 0) && r.worker);
-    const sprintOpen = windowRows.some(r => !FINISHED_OK.has(r.state));
+    const sprintOpen = windowRows.some(r => !FINISHED_ANY.has(r.state));
     const parkedFor = new Set(Object.values(held).map(h => h.task?.to));
     const byWorker = new Map();
     for (const r of windowRows) (byWorker.get(r.worker) || byWorker.set(r.worker, []).get(r.worker)).push(r);
     for (const [worker, wr] of byWorker) {
-      if (!sprintOpen || parkedFor.has(worker) || !wr.every(r => FINISHED_OK.has(r.state) && r.result_id != null)) continue;
+      if (!sprintOpen || parkedFor.has(worker) || !wr.every(r => FINISHED_ANY.has(r.state) && r.result_id != null)) continue;
       const last = wr.reduce((a, b) => (b.result_id > a.result_id ? b : a));
-      if (last.result_id <= (state.result_baseline || 0)) continue;
+      // A failed latest result already woke as a result: no second wake for the same message.
+      if (last.result_id <= (state.result_baseline || 0) || last.state === "failed") continue;
+      // Trim-proof: once a worker's idle wake on a result surfaced (state.idle_seen), never again at or below it.
+      if (last.result_id <= (state.idle_seen?.[worker] ?? 0)) continue;
       wake(`idle:${worker}:${last.result_id}`, {
         wake: "worker-idle", id: last.result_id, task_id: last.task_id, channel: `${ns}-status`,
         line: `${worker} is idle: ${wr.length} task(s) finished, last #${last.result_id} on ${last.task_id}: ${clip(last.summary || "", 120)}`,
@@ -438,7 +553,7 @@ export function planActions(snap, state, cfg) {
       },
     });
   }
-  return { held, actions, sprint_marker: sprintMarker, last_review: lastReview };
+  return { held, actions, sprint_marker: sprintMarker, last_review: lastReview, wake_baselines: nextBase };
 }
 
 // ── Apply ─────────────────────────────────────────────────────────────────────
@@ -459,6 +574,10 @@ export async function applyActions(broker, actions, state, cfg) {
   const surface = async (key, w) => {
     if ((state.surfaced ||= []).includes(key)) return;
     state.surfaced.push(key);
+    if (w.wake === "worker-idle" && key.startsWith("idle:")) {
+      const worker = key.slice(5, key.lastIndexOf(":"));
+      (state.idle_seen ||= {})[worker] = Math.max(state.idle_seen[worker] ?? 0, w.id);
+    }
     wakes.push(w);
     try {
       await broker.send(`${cfg.ns}-orchestrator`, LOOP_SENDER, {
@@ -469,6 +588,8 @@ export async function applyActions(broker, actions, state, cfg) {
   };
   const order = { release: 0, "skip-stopped": 1, start: 1, review: 2, notify: 3, wake: 3 };
   for (const a of [...actions].sort((x, y) => order[x.kind] - order[y.kind])) {
+    // One loop acts per namespace: a loop whose lock was taken over (standby takeover) stops before its next write.
+    if (cfg.ownsLock && !cfg.ownsLock()) { const e = new Error(`lost the ${cfg.ns} lock before ${a.kind}${a.task_id ? ` ${a.task_id}` : ""}`); e.lostLock = true; throw e; }
     if (a.kind === "release") {
       try {
         const r = await broker.send(a.inbox, cfg.sender, a.envelope);
@@ -482,9 +603,26 @@ export async function applyActions(broker, actions, state, cfg) {
       }
     } else if (a.kind === "start") {
       const r = await broker.startWorker(a.worker, a.model);
-      ((state.starts ||= {})[a.worker] ||= []).push(Date.now());
-      state.starts[a.worker] = state.starts[a.worker].filter(ts => Date.now() - ts < HOUR);
-      log(`start ${a.worker}${a.model ? ` [${a.model}]` : ""} for ${a.task_id}: HTTP ${r.status}${r.data?.error ? ` ${r.data.error}` : ""}`);
+      const line = `start ${a.worker}${a.model ? ` [${a.model}]` : ""} for ${a.task_id}: HTTP ${r.status}${r.data?.error ? ` ${r.data.error}` : ""}`;
+      const running = (state.already_running ||= {});
+      if (r.status >= 200 && r.status < 300) {
+        // Only a real start counts toward --max-starts-per-hour (and so toward start-backoff).
+        ((state.starts ||= {})[a.worker] ||= []).push(Date.now());
+        state.starts[a.worker] = state.starts[a.worker].filter(ts => Date.now() - ts < HOUR);
+        delete running[a.worker];
+        log(line);
+      } else if (r.status === 409) {
+        // "already running": the worker is up (GET /workers lagged), nothing was started. Not counted,
+        // logged once per worker per running pid (cb-2026-11-15-loop-409-not-a-start).
+        const pid = /\(pid ([^)]+)\)/.exec(r.data?.error || "")?.[1] ?? "?";
+        if (running[a.worker] !== pid) { running[a.worker] = pid; log(`${line} (running; not counted as a start)`); }
+      } else {
+        // Any other failure (404/500/503...) still counts, so --start-cooldown-ms and start-backoff apply
+        // instead of a retry every tick (cb-2026-11-15-loop-count-failed-starts).
+        ((state.starts ||= {})[a.worker] ||= []).push(Date.now());
+        state.starts[a.worker] = state.starts[a.worker].filter(ts => Date.now() - ts < HOUR);
+        log(line);
+      }
     } else if (a.kind === "skip-stopped") {
       if (!(state.surfaced ||= []).includes(a.key)) state.surfaced.push(a.key);
       const s = a.stopped_on_purpose || {};
@@ -526,7 +664,8 @@ export async function applyActions(broker, actions, state, cfg) {
   return wakes;
 }
 
-let log = (msg) => process.stderr.write(`[orchestrate] ${msg}\n`);
+// Every line carries an ISO time (lines that already start with one keep it), so an incident has a timeline.
+let log = (msg) => process.stderr.write(`[orchestrate] ${/^\d{4}-\d\d-\d\dT/.test(msg) ? "" : new Date().toISOString() + " "}${msg}\n`);
 export function setLogger(fn) { log = fn; }
 const notifySkipLogged = new Set();
 
@@ -613,17 +752,52 @@ export function acquireLock(file, mode, pid = process.pid) {
   return { ok: false, holder: readJson(file) };
 }
 
+// Progress stamp: the holder rewrites its own lock as {pid, mode, at, tick_at, ...extra}. Serialised with a
+// takeover by the same content-named guard removeIfUnchanged uses, so a stamp never overwrites a lock another
+// loop has just taken, and a taker that read the old content sees it changed ("gone") and backs off.
+// Returns true while `pid` still holds the lock, false once it lost it (another pid's lock, or none).
+export function touchLock(file, extra = {}, pid = process.pid, now = new Date()) {
+  const raw = readRaw(file);
+  const cur = raw === null ? null : parseJson(raw);
+  if (!cur || cur.pid !== pid) return false;
+  const guard = `${file}.takeover.${createHash("sha1").update(raw).digest("hex").slice(0, 16)}`;
+  if (!createExclusive(guard, JSON.stringify({ pid, at: now.toISOString() }) + "\n")) return true;  // a taker is mid-check: stamp next time
+  try {
+    if (readRaw(file) !== raw) return readJson(file)?.pid === pid;
+    const tmp = `${file}.tmp.${pid}.${++tmpSeq}`;
+    writeFileSync(tmp, JSON.stringify({ ...cur, ...extra, pid, tick_at: now.toISOString() }) + "\n", { mode: 0o600 });
+    renameSync(tmp, file);
+    return true;
+  } finally { try { unlinkSync(guard); } catch {} }
+}
+
+// The holder's last progress: tick_at (stamped by a loop with this code), else the lock's own `at`.
+export function lockProgressAt(holder) {
+  const t = Date.parse(holder?.tick_at || holder?.at || "");
+  return Number.isFinite(t) ? t : null;
+}
+
+// Take the lock from a live holder that made no progress (service standby takeover). Only succeeds if the lock
+// still holds exactly `raw` (the stalled holder's content, re-checked under its guard): a holder that stamped
+// meanwhile, or a peer that took it first, wins. → true when this pid now holds the lock.
+export function takeOverLock(file, raw, mode, pid = process.pid) {
+  if (removeIfUnchanged(file, raw) !== "removed") return false;
+  return createExclusive(file, JSON.stringify({ pid, mode, at: new Date().toISOString() }) + "\n") || readJson(file)?.pid === pid;
+}
+
 export function releaseLock(file, pid = process.pid) {
   const holder = readJson(file);
   if (holder && holder.pid === pid) try { unlinkSync(file); } catch {}
 }
 
-// A watcher's claim on the namespace: {pid, at} while it runs, {pid: null, released_at} after it exits.
-// Active while the pid lives, or for holdMs after released_at.
+// A watcher's claim on the namespace: {pid, at, headless} while it runs, {pid: null, released_at, headless} after
+// it exits. Active while the pid lives, or for holdMs after released_at — except a headless watcher's, which
+// ends with its pid (no hold: nobody re-arms interactively after it).
 export function preemptActive(file, holdMs, now = Date.now()) {
   const p = readJson(file);
   if (!p) return false;
   if (p.pid && pidAlive(p.pid)) return true;
+  if (p.headless === true) return false;
   const t = Date.parse(p.released_at || p.at || "");
   return Number.isFinite(t) && now - t < holdMs;
 }
@@ -641,19 +815,24 @@ export function answerEnvelope(q, text, from = "human") {
 // One tick: snapshot → plan → apply (or, with dryRun, only plan). State is mutated in place.
 export async function tick(broker, state, cfg) {
   const snap = await snapshot(broker, cfg.ns, state);
-  const { held, actions, sprint_marker, last_review } = planActions(snap, state, cfg);
+  const { held, actions, sprint_marker, last_review, wake_baselines } = planActions(snap, state, cfg);
   if (cfg.dryRun) return { actions, wakes: actions.filter(a => a.kind === "wake").map(a => a.wake) };
   state.held = held;
+  state.wake_classes = [...WAKE_CLASSES]; state.wake_baselines = wake_baselines;
   state.sprint_marker = sprint_marker; state.last_review = last_review;
   state.held_seen = Math.max(state.held_seen || 0, ...snap.held.map(m => m.id));
+  if (snap.feedback) state.feedback_seen = Math.max(state.feedback_seen || 0, ...snap.feedback.map(m => m.id));
   const wakes = await applyActions(broker, actions, state, cfg);
-  return { actions, wakes };
+  // The newest decision-class id this tick evaluated (results, plans, questions): stamped in the lock as seen_id.
+  const ids = [...(snap.ledger.tasks || []).map(r => r.result_id), ...(snap.ledger.plans_awaiting_decision || []).map(p => p.id), ...snap.questions.map(q => q.id)];
+  const seen_id = ids.reduce((m, id) => (Number.isInteger(id) && id > m ? id : m), 0);
+  return { actions, wakes, seen_id };
 }
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
 export function parseArgs(argv) {
-  const cfg = { once: false, dryRun: false, forceNs: false, intervalMs: 15000, maxStartsPerHour: 3, startCooldownMs: 120000, models: {}, reviewer: "reviewer", sender: "orchestrator", sinceId: null, state: null, reviewHead: null, reviewBase: "main", wakeIdle: false, service: false, lock: null, answer: null, text: null, answerFrom: "human" };
+  const cfg = { once: false, dryRun: false, forceNs: false, intervalMs: 15000, maxStartsPerHour: 3, startCooldownMs: 120000, models: {}, reviewer: "reviewer", sender: "orchestrator", sinceId: null, state: null, reviewHead: null, reviewBase: "main", wakeIdle: false, service: false, lock: null, answer: null, text: null, answerFrom: "human", headless: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i], v = () => { if (i + 1 >= argv.length) throw new Error(`${a} needs a value`); return argv[++i]; };
     const int = () => { const n = Number(v()); if (!Number.isInteger(n) || n < 0) throw new Error(`${a} needs a non-negative integer`); return n; };
@@ -663,6 +842,7 @@ export function parseArgs(argv) {
     else if (a === "--wake-idle") cfg.wakeIdle = true;
     else if (a === "--force-ns") cfg.forceNs = true;
     else if (a === "--service") cfg.service = true;
+    else if (a === "--headless") cfg.headless = true;
     else if (a === "--lock") cfg.lock = resolve(v());
     else if (a === "--answer") { const n = Number(v()); if (!Number.isInteger(n) || n <= 0) throw new Error("--answer needs a question id"); cfg.answer = n; }
     else if (a === "--text") cfg.text = v();
@@ -683,6 +863,7 @@ export function parseArgs(argv) {
   if (cfg.answer != null && !(cfg.text && cfg.text.trim())) throw new Error("--answer needs --text \"<answer>\"");
   if (cfg.text != null && cfg.answer == null) throw new Error("--text is only for --answer");
   if (cfg.service && (cfg.once || cfg.dryRun)) throw new Error("--service cannot be combined with --once or --dry-run");
+  if (cfg.service && cfg.headless) throw new Error("--headless is for a watch run, not --service");
   if (!/^[a-z0-9][a-z0-9_.-]*$/i.test(cfg.answerFrom)) throw new Error("--answer-from must be a sender name");
   return cfg;
 }
@@ -701,10 +882,12 @@ async function main() {
   }
   cfg.state ||= defaultStatePath(cfg.ns);
   cfg.reviewHead ||= process.env.ORCHESTRATION_LOOP_REVIEW_HEAD || null;
+  // Progress stamp hook (set once the loop holds its lock): every completed broker call counts as progress.
+  let onProgress = () => {};
   let broker;
   while (!broker) {
     try { broker = await connectBroker({ url: process.env.BROKER_URL, secret: process.env.BROKER_SECRET || process.env.SHARED_SECRET,
-                                         orchestratorToken: process.env.ORCHESTRATOR_TOKEN || null }); }
+                                         orchestratorToken: process.env.ORCHESTRATOR_TOKEN || null, onCall: () => onProgress() }); }
     catch (e) {
       if (!e.transient || cfg.once || cfg.dryRun) throw e;
       log(`connect failed: ${clip(e.message, 200)}; retrying in ${cfg.intervalMs}ms`);
@@ -722,10 +905,123 @@ async function main() {
   let held = false, preempting = false;
   const release = () => {
     if (held) { releaseLock(lock); held = false; }
-    if (preempting) { writePreempt(preempt, { pid: null, released_at: new Date().toISOString() }); preempting = false; }
+    if (preempting) { writePreempt(preempt, { pid: null, released_at: new Date().toISOString(), headless: cfg.headless }); preempting = false; }
   };
-  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => { release(); process.exit(0); });
+  const iso = () => new Date().toISOString();
+  for (const [sig, signo] of [["SIGTERM", 15], ["SIGINT", 2], ["SIGHUP", 1]]) process.on(sig, () => {
+    release();
+    if (!cfg.service) process.exit(0);
+    // Never exit 0 in service mode: launchd relaunches any non-zero exit (launchctl bootout stops it for good).
+    log(`${iso()} service ${cfg.ns} pid ${process.pid} got ${sig}: lock released, exit ${128 + signo}`);
+    process.exit(128 + signo);
+  });
+  if (cfg.service) process.on("beforeExit", () => {
+    // Nothing left to run while main() is still pending (it never resolves in service mode): not a clean stop.
+    log(`${iso()} service ${cfg.ns} pid ${process.pid}: event loop drained while the loop was running, exit 1`);
+    release();
+    process.exit(1);
+  });
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const envMs = (k, d) => { const n = Number(process.env[k]); return Number.isFinite(n) && n > 0 ? n : d; };
+  const maxBackoffMs = Math.max(cfg.intervalMs, envMs("ORCHESTRATE_MAX_BACKOFF_MS", 5 * 60_000));
+  const silentMs = envMs("ORCHESTRATE_SILENT_ALERT_MS", 15 * 60_000);
+  const silentRepeatMs = envMs("ORCHESTRATE_SILENT_ALERT_REPEAT_MS", HOUR);
+  // A loop that lives: a watcher whose pid runs, or a lock holder (other than this service) whose pid runs.
+  const liveLoop = () => {
+    const p = readJson(preempt);
+    if (p?.pid && pidAlive(p.pid)) return true;
+    const h = readJson(lock);
+    return !!(h?.pid && h.pid !== process.pid && pidAlive(h.pid));
+  };
+  // Silent-down episode while the service is in standby: { since, baseline (max id of <ns>-orchestrator), alerted, checkedAt }.
+  let down = null, lastSilentAlert = 0;
+  const checkSilentDown = async () => {
+    if (liveLoop()) { down = null; return; }
+    const now = Date.now();
+    if (!down) {
+      // A released watcher's marker dates the start of the gap; otherwise it starts now.
+      const rel = Date.parse(readJson(preempt)?.released_at || "");
+      down = { since: Number.isFinite(rel) && rel < now ? rel : now, baseline: null, alerted: false, checkedAt: 0 };
+    }
+    try {
+      if (down.baseline == null) { down.baseline = await broker.maxId(`${cfg.ns}-orchestrator`); return; }
+      if (down.alerted || now - down.since < silentMs || now - lastSilentAlert < silentRepeatMs || now - down.checkedAt < 60_000) return;
+      down.checkedAt = now;
+      const max = await broker.maxId(`${cfg.ns}-orchestrator`);
+      if (!(max > down.baseline)) return;
+      const mins = Math.round((now - down.since) / 60_000);
+      const line = `no orchestration loop has run for ${cfg.ns} for ${mins} min (since ${new Date(down.since).toISOString()}) and ${cfg.ns}-orchestrator got messages after #${down.baseline} (newest #${max}); the service is in standby because the namespace is still preempted. Re-arm the watcher, or let the hold (ORCHESTRATE_PREEMPT_HOLD_MS) expire`;
+      log(`${iso()} silent-down alert: ${line}`);
+      await broker.send(`${cfg.ns}-orchestrator`, LOOP_SENDER, {
+        type: "note", task_id: `${cfg.ns}-orchestration-loop`, from: LOOP_SENDER, to: "orchestrator",
+        subject: clip(`orchestration loop down ${mins}m with unread messages`, 120), body: line,
+      });
+      down.alerted = true; lastSilentAlert = now;   // a failed post is retried on the next check (≥ 60s)
+    } catch (e) { log(`silent-down check failed: ${clip(e.message, 200)}`); }
+  };
+  // Progress + ownership. The holder stamps tick_at (and seen_id, the newest decision id its last tick evaluated)
+  // into its lock after every tick and after a completed broker call (at most every 15s), so a loop whose calls
+  // hang stops advancing it. Before each action it re-reads the lock (cfg.ownsLock); a loop that lost it stops.
+  const takeoverMs = envMs("ORCHESTRATE_TAKEOVER_MS", 20 * 60_000);
+  let lastStamp = 0, seenId = null, lost = false;
+  cfg.ownsLock = () => !lost && readJson(lock)?.pid === process.pid;
+  const stamp = (force = false) => {
+    if (!held || cfg.dryRun || (!force && Date.now() - lastStamp < 15_000)) return;
+    lastStamp = Date.now();
+    try { if (!touchLock(lock, seenId != null ? { seen_id: seenId } : {})) lost = true; }
+    catch (e) { log(`lock stamp failed: ${clip(e.message, 160)}`); }
+  };
+  onProgress = () => stamp();
+  // A loop whose lock another loop took: log it; a watcher exits 2 (orchestrator-watch.sh passes it through, as
+  // for "namespace held"), a service goes back to standby. Its unsaved state is dropped: the new holder re-read it.
+  const lostLock = () => {
+    const h = readJson(lock);
+    log(`${iso()} lost ${cfg.ns} to pid ${h?.pid ?? "?"} (${h?.mode ?? "?"}): ${cfg.service ? "back to standby" : "exiting"} without acting`);
+    held = false; lost = false; preempting = cfg.service ? preempting : false;
+    if (!cfg.service) { const e = new Error(`namespace ${cfg.ns} was taken over by pid ${h?.pid ?? "?"} (${h?.mode ?? "?"} mode, ${lock})`); e.exitCode = 2; throw e; }
+  };
+  // Standby takeover: { pid, raw, baseline } of the live holder being watched (baseline = <ns>-status max id when
+  // its stall was first seen, for a holder that stamps no seen_id).
+  let stalled = null;
+  const tryTakeover = async () => {
+    const raw = readRaw(lock), h = raw && parseJson(raw);
+    if (!h?.pid || h.pid === process.pid || !pidAlive(h.pid)) { stalled = null; return false; }
+    const p = readJson(preempt);
+    if (p?.pid && pidAlive(p.pid) && p.pid !== h.pid) { stalled = null; return false; }   // a different live watcher claims it
+    const since = lockProgressAt(h), now = Date.now();
+    if (since == null || now - since < takeoverMs) { stalled = null; return false; }
+    try {
+      if (stalled?.pid !== h.pid) stalled = { pid: h.pid, baseline: Number.isInteger(h.seen_id) ? h.seen_id : await broker.maxId(`${cfg.ns}-status`) };
+      const d = await broker.firstDecision(cfg.ns, Number.isInteger(h.seen_id) ? h.seen_id : stalled.baseline);
+      if (!d) return false;
+      if (readRaw(lock) !== raw) return false;   // the holder stamped (or let go) while we asked: not stalled
+      const mins = Math.round((now - since) / 60_000);
+      if (!takeOverLock(lock, raw, "service")) return false;
+      writePreempt(preempt, { pid: null, released_at: iso(), headless: true, superseded_by: process.pid, superseded_pid: h.pid });
+      log(`${iso()} service takeover for ${cfg.ns}: holder pid ${h.pid} (${h.mode ?? "?"}) made no progress for ${mins} min while #${d.id} (${d.type}) waits; taking over (ORCHESTRATE_TAKEOVER_MS=${takeoverMs})`);
+      stalled = null;
+      return true;
+    } catch (e) { log(`takeover check failed: ${clip(e.message, 200)}`); return false; }
+  };
+  // Stale code: launchd keeps a service on the orchestrate.mjs it started with (dx ran 11-15 code through 11-22,
+  // missing the 11-16 idle-wake fix). Once the file on disk changes, log it and post one note to <ns>-orchestrator.
+  const selfFile = fileURLToPath(import.meta.url);
+  const mtime = () => { try { return statSync(selfFile).mtimeMs; } catch { return null; } };
+  const startedAt = iso(), loadedMtime = mtime();
+  let codeCheckedAt = 0, codeAlerted = false;
+  const checkStaleCode = async () => {
+    if (!cfg.service || codeAlerted || loadedMtime == null || Date.now() - codeCheckedAt < 10 * 60_000) return;
+    codeCheckedAt = Date.now();
+    const m = mtime();
+    if (m == null || m === loadedMtime) return;
+    const line = `service pid ${process.pid} for ${cfg.ns} runs runner/orchestrate.mjs as loaded at ${startedAt}; the file changed on ${new Date(m).toISOString()}, so fixes since then are not live. Restart com.claude.broker.orchestrate.${cfg.ns} (human-approved) to load them`;
+    log(`${iso()} stale code: ${line}`);
+    try {
+      await broker.send(`${cfg.ns}-orchestrator`, LOOP_SENDER, { type: "note", task_id: `${cfg.ns}-orchestration-loop`, from: LOOP_SENDER, to: "orchestrator",
+                                                                subject: clip(`orchestration service runs stale code (loaded ${startedAt})`, 120), body: line });
+      codeAlerted = true;
+    } catch (e) { log(`stale-code note not posted: ${clip(e.message, 200)}`); }
+  };
   // A service sleeps in 1s steps so a watcher's preempt takes effect within a second, not a whole interval.
   const nap = async (ms) => {
     for (const end = Date.now() + ms; Date.now() < end;) {
@@ -752,7 +1048,7 @@ async function main() {
     if (!cfg.dryRun && !cfg.service) {
       // Watch mode: the interactive orchestrator owns the namespace. Claim it, make a running service stand down.
       let r = acquireLock(lock, "watch");
-      if (r.ok || r.holder?.mode === "service") { writePreempt(preempt, { pid: process.pid, at: new Date().toISOString() }); preempting = true; }
+      if (r.ok || r.holder?.mode === "service") { writePreempt(preempt, { pid: process.pid, at: new Date().toISOString(), headless: cfg.headless }); preempting = true; }
       if (!r.ok && r.holder?.mode === "service") {
         log(`service loop pid ${r.holder.pid} holds ${cfg.ns}: asking it to stand down`);
         const deadline = Date.now() + Math.max(120_000, 4 * cfg.intervalMs);
@@ -765,22 +1061,27 @@ async function main() {
       held = true;
     }
     let state = cfg.service ? null : await loadOrInit();
-    let standbyLogged = null;
+    let standbyLogged = null, failStreak = 0;
     for (;;) {
+      if (held && !cfg.dryRun && !cfg.ownsLock()) { lostLock(); state = null; }
       if (cfg.service) {
+        await checkStaleCode();
         if (held && preemptActive(preempt, holdMs)) {
           saveState(cfg.state, state); releaseLock(lock); held = false; state = null;
-          log(`interactive watcher claimed ${cfg.ns}: service standing down`);
+          log(`${iso()} ${readJson(preempt)?.headless === true ? "headless" : "interactive"} watcher claimed ${cfg.ns}: service standing down`);
         }
         if (!held) {
-          let why = preemptActive(preempt, holdMs) ? "an interactive watcher holds it (or exited less than ORCHESTRATE_PREEMPT_HOLD_MS ago)" : null;
+          let why = preemptActive(preempt, holdMs) ? "a watcher holds it (or an interactive one exited less than ORCHESTRATE_PREEMPT_HOLD_MS ago)" : null;
           if (!why) { const r = acquireLock(lock, "service"); if (r.ok) held = true; else why = `pid ${r.holder?.pid ?? "?"} (${r.holder?.mode ?? "?"}) holds ${lock}`; }
+          // A live holder that made no progress for ORCHESTRATE_TAKEOVER_MS while a decision waits loses the namespace.
+          if (!held && await tryTakeover()) held = true;
           if (!held) {
-            if (standbyLogged !== why) { log(`service standby for ${cfg.ns}: ${why}`); standbyLogged = why; }
+            if (standbyLogged !== why) { log(`${iso()} service standby for ${cfg.ns}: ${why}`); standbyLogged = why; }
+            await checkSilentDown();
             await sleep(cfg.intervalMs);
             continue;
           }
-          standbyLogged = null;
+          standbyLogged = null; down = null;
           log(`service loop holds ${cfg.ns} (pid ${process.pid})`);
           state = await loadOrInit(); // re-read: a watcher may have advanced it meanwhile
         }
@@ -788,18 +1089,28 @@ async function main() {
       let out;
       try { out = await tick(broker, state, cfg); }
       catch (e) {
+        if (e.lostLock) { lostLock(); state = null; continue; }   // service only: a watcher threw above
         // Broker/network still failing after the per-call retries: skip this tick, try again next one.
         // The in-memory state keeps whatever the tick already applied (a release done before the failure stays
         // recorded, so it is not sent twice) and is saved; surfaced wakes carry over. --once has no next tick.
         if (!e.transient || cfg.once || cfg.dryRun) throw e;
-        log(`tick skipped: ${clip(e.message, 200)}; next tick in ${cfg.intervalMs}ms`);
+        // A service backs off while the broker keeps failing (intervalMs·2^(n-1), capped); watch mode keeps its interval.
+        failStreak++;
+        const wait = cfg.service ? Math.min(maxBackoffMs, cfg.intervalMs * 2 ** Math.min(failStreak - 1, 20)) : cfg.intervalMs;
+        log(`tick skipped: ${clip(e.message, 200)}; next tick in ${wait}ms${failStreak > 1 ? ` (${failStreak} in a row)` : ""}`);
+        if (held && !cfg.ownsLock()) continue;   // taken over meanwhile: never save over the new holder's state
         saveState(cfg.state, state);
-        await nap(cfg.intervalMs);
+        stamp(true);
+        await nap(wait);
         continue;
       }
+      if (failStreak) { log(`${iso()} tick ok again after ${failStreak} transient failure(s)`); failStreak = 0; }
       const { actions, wakes } = out;
       if (cfg.dryRun) { for (const a of actions) console.log(JSON.stringify({ dry_run: true, ...a })); return; }
+      if (held && !cfg.ownsLock()) continue;     // taken over during the tick: the top of the loop handles it
       saveState(cfg.state, state);
+      if (out.seen_id) seenId = Math.max(seenId || 0, out.seen_id);
+      stamp(true);
       for (const w of wakes) { const { note_task_id, ...line } = w; console.log(JSON.stringify(line)); }
       if (cfg.once || (wakes.length && !cfg.service)) return;
       await nap(cfg.intervalMs);
@@ -825,5 +1136,13 @@ export async function answerQuestion(broker, cfg) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().then(() => process.exit(0), (e) => { console.error(`orchestrate: ${e.exitCode ? e.message : e.stack || e.message}`); process.exit(e.exitCode ?? 1); });
+  // A --service main() never returns; if it ever does, exit 1 so launchd relaunches it (never a silent exit 0).
+  const service = process.argv.includes("--service");
+  main().then(() => {
+    if (service) { log(`${new Date().toISOString()} service main() returned: exit 1`); process.exit(1); }
+    process.exit(0);
+  }, (e) => {
+    console.error(`orchestrate: ${service ? `${new Date().toISOString()} ` : ""}${e.exitCode ? e.message : e.stack || e.message}`);
+    process.exit(e.exitCode || 1);
+  });
 }

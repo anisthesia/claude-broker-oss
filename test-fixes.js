@@ -756,12 +756,25 @@ async function run() {
     assert(emptyPurge.includes("Purged 0"), "purge_channel: purging empty channel returns 0");
 
     // older_than_ms: only removes messages older than threshold
-    await call(a, "send_message", { channel: pCh, sender: "x", content: "old" });
-    await new Promise(r => setTimeout(r, 250));
-    await call(a, "send_message", { channel: pCh, sender: "x", content: "new" });
-    const partialPurge = await call(a, "purge_channel", { channel: pCh, older_than_ms: 150 });
+    // older_than_ms timing (same approach as 189f135): old message sent GAP before the new one, cutoff CUT in between.
+    // The old side is safe by construction (age >= GAP > CUT); the new side needs send+purge inside CUT, so the elapsed
+    // time is measured and an attempt that ate the slack (loaded host) is rerun on a fresh channel, never asserted.
+    const GAP = 2500, CUT = 2000, SLACK = 250;
+    let partialPurge, afterPartial;
+    for (let n = 0; n < 3; n++) {
+      const ch2 = `${pCh}-older${n}`;
+      await call(a, "send_message", { channel: ch2, sender: "x", content: "old" });
+      await new Promise(r => setTimeout(r, GAP));
+      const t0 = Date.now();
+      await call(a, "send_message", { channel: ch2, sender: "x", content: "new" });
+      partialPurge = await call(a, "purge_channel", { channel: ch2, older_than_ms: CUT });
+      const elapsed = Date.now() - t0;
+      afterPartial = await call(a, "read_messages", { channel: ch2, since_id: 0 });
+      await call(a, "purge_channel", { channel: ch2 });
+      if (elapsed < CUT - SLACK) break;
+      console.log(`  (older_than_ms attempt ${n + 1}: new-send+purge took ${elapsed}ms of ${CUT}ms — host loaded, rerunning)`);
+    }
     assert(partialPurge.includes("Pruned 1"), `purge_channel: partial purge removed 1 (got: ${partialPurge})`);
-    const afterPartial = await call(a, "read_messages", { channel: pCh, since_id: 0 });
     assert(afterPartial.includes("new") && !afterPartial.includes("old"),
       "purge_channel: old message gone, new message survives");
 

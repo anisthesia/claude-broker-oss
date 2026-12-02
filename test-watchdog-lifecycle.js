@@ -7,6 +7,10 @@
 //       one type:question (reason relaunch-cap) to the orchestrator inbox and nothing is launched again until
 //       new inbox work; a watchdog fallback handoff counts as no progress; a session that posted a result
 //       resets the streak
+//   [2b] transient model-API failures: 403 Cloudflare / API Error 500 exits are booked 'transient' (no relaunch
+//       streak, no fallback handoff, backoff); WATCHDOG_TRANSIENT_CAP stops with one provider-outage question;
+//       session_scan books only the terminal error (a recovered api_retry 5xx + a real crash is a crash) and never
+//       a 401 / expired OAuth token — both reach the relaunch cap at 3; TRANSIENT_RE carries the bare-5xx alternative
 //   [3] done-idle (WATCHDOG_DONE_GRACE_S): case A a finished session is ended after the grace, as a clean exit,
 //       no fallback handoff, no relaunch; case B a second pending task keeps it running; case C a
 //       FORCE_START survives all slots being busy and launches once a slot frees
@@ -71,6 +75,9 @@ function prepareWatchdogCopy() {
 
 // A stand-in for the claude CLI. Each launch takes the next action from FAKE_PLAN (comma-separated, last repeats):
 //   fail            exit 3 at once                         failresult   post a PASS result for FAKE_TASK, then exit 3
+//   cfail           the dx 403 Cloudflare auth error on stderr, exit 1   xfail  an is_error result "API Error: 500 … api_error", exit 1
+//   afail           an expired-OAuth 401 'Failed to authenticate. API Error' on stderr, exit 1 (permanent, not transient)
+//   rfail           an api_retry 503 the session recovers from (a streamed assistant turn follows), then a crash on stderr, exit 1
 //   resultsleep:<s> post a PASS result, sleep <s> seconds  progress:<s> post an in-progress status, sleep
 //   usagefail       one streamed assistant message (usage below, no result event), exit 3
 //   usagehang:<s>   the same message, then sleep <s> seconds (ended by MAX_SESSION_SECONDS)
@@ -103,6 +110,10 @@ usage() { echo "{\\"type\\":\\"assistant\\",\\"session_id\\":\\"sess-$n\\",\\"me
 case "$act" in
   fail) exit 3 ;;
   failresult) res; exit 3 ;;
+  cfail) echo 'Failed to authenticate. API Error: 403 Attention Required! | Cloudflare' >&2; exit 1 ;;
+  xfail) echo '{"type":"result","subtype":"success","is_error":true,"session_id":"sess-x","result":"API Error: 500 {\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"api_error\\",\\"message\\":\\"Internal server error\\"}}"}'; exit 1 ;;
+  afail) echo 'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}' >&2; exit 1 ;;
+  rfail) echo '{"type":"system","subtype":"api_retry","error_status":503,"session_id":"sess-rf"}'; usage; echo 'tool process crashed' >&2; exit 1 ;;
   resultsleep:*) res; exec sleep "\${act#*:}" ;;
   progress:*) post "$FAKE_STATUS" "{\\"type\\":\\"status\\",\\"task_id\\":\\"$FAKE_TASK\\",\\"from\\":\\"$snd\\",\\"to\\":\\"orchestrator\\",\\"subject\\":\\"working\\",\\"body\\":\\"going\\"}"; exec sleep "\${act#*:}" ;;
   progressexit) post "$FAKE_STATUS" "{\\"type\\":\\"status\\",\\"task_id\\":\\"$FAKE_TASK\\",\\"from\\":\\"$snd\\",\\"to\\":\\"orchestrator\\",\\"subject\\":\\"working\\",\\"body\\":\\"going\\"}"; exit 0 ;;
@@ -283,6 +294,97 @@ async function testRelaunchCap(client) {
     expect(/relaunch streak \(2\) reset/.test(w3.log()), "log: 'session made progress — relaunch streak (2) reset'", w3.log());
     expect((await questions(client, ns3)).length === 1, "one question", await questions(client, ns3));
   } finally { await w3.stop(); cleanup(dir3); }
+}
+
+// ─── 2b. transient model-API failures (WATCHDOG_TRANSIENT_CAP) ─────────────────
+
+async function testTransient(client) {
+  console.log("\n[2b] transient API errors: the dx case (3× 403 Cloudflare) does not trip the relaunch cap; the transient cap stops with a provider-outage question");
+  const tEnv = { WATCHDOG_TRANSIENT_DELAY: "1", WATCHDOG_TRANSIENT_MAX_S: "2" };
+  const ns = `wt${TAG}`, dir = freshDir({ git: true, dirty: true }), task = `${ns}-t1`;
+  await dispatch(client, ns, task);
+  const w = startWatchdog({ ns, dir, plan: "cfail,xfail,cfail,resultsleep:30", task, env: tEnv });
+  try {
+    expect(await until(() => hasResult(client, ns, task), 45_000), "the 4th (normal) session runs and posts its result after 3 transient failures", { launches: launches(dir), log: w.log().slice(-1500) });
+    expect(launches(dir).length === 4, "4 launches", launches(dir));
+    expect(/transient streak 3\/6, not a crash/.test(w.log()) && /Cloudflare/.test(w.log()) && /api_error|API Error: 500|Internal server error/.test(w.log()),
+      "log: each failure booked transient (streak 3/6), Cloudflare (stderr) and API Error 500 (is_error result) both matched", w.log());
+    expect(!/relaunch streak|relaunch cap|non-zero exit|fallback handoff/.test(w.log()), "not a crash: no relaunch streak, no fallback handoff (dirty worktree)", w.log());
+    expect((await questions(client, ns)).length === 0, "no question (no relaunch-cap, no provider-outage)", await questions(client, ns));
+    const st = await channelMsgs(client, `${ns}-status`);
+    expect(!st.some(m => m.body?.source === "watchdog"), "no watchdog fallback handoff on the status channel", st.map(m => [m.type, m.body?.source]));
+    // The xfail session has a result event, so its row (if any) is billed from it and carries no end_reason.
+    const rows = await waitRows(dir, 2);
+    expect(rows.filter(r => r.end_reason === "transient").length === 2 && !rows.some(r => r.end_reason === "crash"), "usage ledger: both result-less (cfail) sessions book end_reason 'transient', none 'crash'", rows.map(r => r.end_reason));
+    const tel = JSON.stringify(await channelMsgs(client, `${ns}-telemetry`));
+    expect(tel.includes('"end_reason":"transient"') && tel.includes('"reason":"transient","attempt":3'), "session-end heartbeats carry end_reason transient and backoff {reason transient, attempt 3}", tel.slice(0, 800));
+  } finally { await w.stop(); cleanup(dir); }
+
+  console.log("   a permanent auth failure stops at WATCHDOG_TRANSIENT_CAP with one provider-outage question");
+  const ns2 = `wu${TAG}`, dir2 = freshDir(), task2 = `${ns2}-t1`;
+  await dispatch(client, ns2, task2);
+  const w2 = startWatchdog({ ns: ns2, dir: dir2, plan: "cfail", task: task2, env: { ...tEnv, WATCHDOG_TRANSIENT_CAP: "4" } });
+  try {
+    expect(await w2.waitFor(/transient cap reached \(4 in a row\) — provider outage, capped/, 45_000), "the 4th transient failure reaches the transient cap (above the relaunch cap of 3)", w2.log());
+    const qs = await questions(client, ns2);
+    expect(qs.length === 1, "exactly one question", qs.length);
+    const q = qs[0] || {};
+    expect(q.body?.reason === "provider-outage" && /provider outage/.test(q.subject || "") && !/crash/i.test((q.subject || "").replace("not a crash loop", ""))
+      && q.body?.count === 4 && JSON.stringify(q.body?.exit_codes) === "[1,1,1,1]" && /Cloudflare/.test(q.body?.matched || "")
+      && q.body?.expected_reply_channel === `${ns2}-backend` && q.task_id === task2 && q.body?.backoff_s?.length === 4,
+      "question: reason provider-outage, subject says 'provider outage', count 4, exit_codes, matched text, backoff history, reply channel the inbox", q);
+    expect(!/relaunch cap/.test(w2.log()), "no relaunch-cap", w2.log());
+    await sleep(5000);
+    expect(launches(dir2).length === 4 && (await questions(client, ns2)).length === 1, "capped: no 5th launch, no second question", { launches: launches(dir2), q: (await questions(client, ns2)).length });
+    await dispatch(client, ns2, `${ns2}-t2`);
+    expect(await w2.waitFor(/leaving the capped state/, 15_000), "new inbox work lifts the cap", w2.log());
+  } finally { await w2.stop(); cleanup(dir2); }
+
+  // session_scan itself (extracted from the watchdog copy): transient = the TERMINAL error only, never a 401.
+  console.log("   session_scan: only a terminal error is transient; a 401 / expired OAuth token never is");
+  const sdir = mkdtempSync(join(SCRATCH, "scan-"));
+  const fnSrc = (readFileSync(WD_BIN, "utf8").match(/^session_scan\(\) \{[\s\S]*?^\}$/m) || [])[0];
+  expect(!!fnSrc, "session_scan() found in watchdog.sh");
+  const fnFile = join(sdir, "session_scan.sh"); writeFileSync(fnFile, (fnSrc || "") + "\n");
+  const scan = (name, lines) => {
+    const f = join(sdir, name); writeFileSync(f, lines.join("\n") + "\n");
+    const r = spawnSync("bash", ["-c", 'source "$1"; session_scan "$2" | head -n 1', "scan", fnFile, f], { encoding: "utf8" });
+    return `${r.stdout || ""}${r.stderr || ""}`.trim().split(" ");   // [size, read, create, sid, is_error, rate_limited, transient]
+  };
+  const retry503 = '{"type":"system","subtype":"api_retry","error_status":503,"session_id":"s1"}';
+  const turn = '{"type":"assistant","session_id":"s1","message":{"id":"m1","usage":{"input_tokens":10}}}';
+  const auth401 = 'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}';
+  const cases = [
+    ["recovered api_retry 503, then an unrelated crash on stderr", [retry503, turn, "tool process crashed"], "0"],
+    ["api_retry 503 not recovered, then an is_error result", [turn, retry503, '{"type":"result","is_error":true,"subtype":"error_during_execution","session_id":"s1"}'], "1"],
+    ["the dx 403 Cloudflare auth error on stderr", ["Failed to authenticate. API Error: 403 Attention Required! | Cloudflare"], "1"],
+    ["a 401 expired-OAuth 'Failed to authenticate. API Error' on stderr", [auth401], "0"],
+    ["a 401 is_error result (authentication_error)", ['{"type":"result","is_error":true,"subtype":"success","session_id":"s1","result":"API Error: 401 authentication_error Invalid bearer token"}'], "0"],
+    ["an error event with error_status 401", ['{"type":"system","subtype":"api_retry","error_status":401,"session_id":"s1"}'], "0"],
+    ["a 502 status line on stderr (the bare-5xx alternative)", ["upstream 502 status from api"], "1"],
+  ];
+  for (const [label, lines, want] of cases) { const r = scan(`c${cases.findIndex(c => c[0] === label)}`, lines); expect(r[6] === want, `scan: ${label} → transient ${want}`, r.join(" ")); }
+
+  // TRANSIENT_RE (grep form) carries the bare-5xx alternative, so 'matched' is populated for such a session.
+  const re = (readFileSync(WD_BIN, "utf8").match(/^TRANSIENT_RE='(.*)'$/m) || [])[1] || "";
+  const g = spawnSync("grep", ["-oiE", re], { input: "upstream 502 status from api\n", encoding: "utf8" });
+  expect(g.status === 0 && /502/.test(g.stdout), "TRANSIENT_RE matches the bare-5xx alternative (502 … status)", { re, out: g.stdout });
+  cleanup(sdir);
+
+  // End to end: neither a 401 nor a recovered retry + crash is booked transient — both reach the relaunch cap at 3.
+  for (const [act, label] of [["afail", "an expired-OAuth 401"], ["rfail", "a recovered api_retry 503 + a real crash"]]) {
+    console.log(`   ${label} is a crash: relaunch-cap at 3, not provider-outage`);
+    const ns3 = `wp${act[0]}${TAG}`, dir3 = freshDir(), task3 = `${ns3}-t1`;
+    await dispatch(client, ns3, task3);
+    const w3 = startWatchdog({ ns: ns3, dir: dir3, plan: act, task: task3, env: tEnv });
+    try {
+      expect(await w3.waitFor(/relaunch cap reached \(3 in a row: crash,crash,crash\)/, 45_000), `${act}: the third session reaches the relaunch cap (3), not the transient cap`, w3.log());
+      expect(!/transient streak|provider outage/.test(w3.log()), `${act}: no session booked transient`, w3.log());
+      const qs = await questions(client, ns3);
+      expect(qs.length === 1 && qs[0].body?.reason === "relaunch-cap" && JSON.stringify(qs[0].body?.exit_codes) === "[1,1,1]", `${act}: one relaunch-cap question, exit_codes [1,1,1]`, qs);
+      expect(launches(dir3).length === 3, `${act}: 3 launches`, launches(dir3));
+    } finally { await w3.stop(); cleanup(dir3); }
+  }
 }
 
 // ─── 3. done-idle and FORCE_START ──────────────────────────────────────────────
@@ -540,6 +642,7 @@ async function main() {
   try {
     await testCost(client);
     await testRelaunchCap(client);
+    await testTransient(client);
     await testLifecycle(client);
     await testOrchIdle(client);
     await testKeyMismatch(client);

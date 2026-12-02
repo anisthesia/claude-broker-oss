@@ -926,14 +926,76 @@ function migrationFixtures(old) {
 
 const canon = (o) => JSON.stringify(o, (_k, v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v));
 
+// cb-2026-11-14-dx-plan-gate (orchestrator-approved #216179): dx.json intentionally gained exactly two type-list
+// additions after 03eceb7 — `plan` on dx-status and `plan-decision` on the worker inboxes (plus the plan_gate flag,
+// which is not part of verdicts). Apply only those to the baseline so every other part of the manifest stays pinned.
+function applyDxPlanGateToBaseline(old, now) {
+  const inboxes = new Set(now.channel_groups.find((g) => g.kind === "worker-inbox" && g.names.length > 1)?.names ?? []);
+  // 14 = the 11 of 03eceb7 plus dx-commerce, dx-workforce and dx-vision (see applyDxCommerceToBaseline, applyDxWorkerAfterToBaseline)
+  expect(inboxes.size === 14 && inboxes.has("dx-commerce") && inboxes.has("dx-workforce") && inboxes.has("dx-vision"), "dx: found the 14 worker inboxes of the worker-inbox group (11 + dx-commerce + dx-workforce + dx-vision)", [...inboxes]);
+  old.plan_gate = true;
+  for (const c of old.channels) {
+    if (c.name === "dx-status") c.types = [...c.types, "plan"];
+    else if (inboxes.has(c.name)) c.types = [...c.types, "plan-decision"];
+  }
+}
+
+// cb-2026-11-20-dx-commerce-worker (a692459): dx.json intentionally gained worker `commerce` (inbox dx-commerce).
+// The delta applied to the 03eceb7 baseline is exactly: (1) worker `commerce` right after `kisan`, (2) channel
+// `dx-commerce`, a copy of dx-kisan, right after it, (3) `commerce` right after `kisan` in every string list that
+// names workers (the `to` enums) and in the depends_on task-id pattern. Nothing else may differ. Must run after
+// applyDxPlanGateToBaseline so dx-commerce inherits dx-kisan's plan-decision type.
+function applyDxCommerceToBaseline(old) {
+  const addAfterKisan = (list, make) => { const i = list.findIndex((x) => make.match(x)); list.splice(i + 1, 0, make.add(list[i])); };
+  addAfterKisan(old.workers, { match: (w) => w.name === "kisan", add: () => ({ name: "commerce", inbox: "dx-commerce", role: "worker" }) });
+  addAfterKisan(old.channels, { match: (c) => c.name === "dx-kisan", add: (c) => ({ ...structuredClone(c), name: "dx-commerce" }) });
+  const walk = (v) => {
+    if (Array.isArray(v)) {
+      if (v.includes("kisan") && !v.includes("commerce")) v.splice(v.indexOf("kisan") + 1, 0, "commerce");
+      v.forEach(walk);
+    } else if (v && typeof v === "object") {
+      for (const [k, x] of Object.entries(v)) {
+        if (typeof x === "string" && x.includes("|kisan|qa|")) v[k] = x.replace("|kisan|qa|", "|kisan|commerce|qa|");
+        else walk(x);
+      }
+    }
+  };
+  walk(old);
+}
+
+// cb-2026-11-23-dx-workforce-worker / cb-2026-11-24-dx-vision-worker: dx.json intentionally gained worker `workforce`
+// (inbox dx-workforce) after `commerce`, then worker `vision` (inbox dx-vision) after `workforce`, each the same delta as
+// commerce: (1) worker <name> after <prev>, (2) channel dx-<name>, a copy of dx-<prev>, after it, (3) <name> after <prev>
+// in every worker string list and in the depends_on task-id pattern. Nothing else may differ. Apply in order, after
+// applyDxCommerceToBaseline.
+function applyDxWorkerAfterToBaseline(old, prev, name) {
+  const addAfter = (list, match, add) => { const i = list.findIndex(match); list.splice(i + 1, 0, add(list[i])); };
+  addAfter(old.workers, (w) => w.name === prev, () => ({ name, inbox: `dx-${name}`, role: "worker" }));
+  addAfter(old.channels, (c) => c.name === `dx-${prev}`, (c) => ({ ...structuredClone(c), name: `dx-${name}` }));
+  const walk = (v) => {
+    if (Array.isArray(v)) {
+      if (v.includes(prev) && !v.includes(name)) v.splice(v.indexOf(prev) + 1, 0, name);
+      v.forEach(walk);
+    } else if (v && typeof v === "object") {
+      for (const [k, x] of Object.entries(v)) {
+        if (typeof x === "string" && x.includes(`|${prev}|qa|`)) v[k] = x.replace(`|${prev}|qa|`, `|${prev}|${name}|qa|`);
+        else walk(x);
+      }
+    }
+  };
+  walk(old);
+}
+
 function testManifestMigration() {
   console.log(`\n── dx / tally: manifest v2 rewrite == ${MIGRATION_BASE} originals (verdicts, error text, resolved form) ──`);
   for (const n of ["dx", "tally"]) {
     const file = `schemas/manifests/${n}.json`;
+    if (!existsSync(file)) { console.log(`  - SKIP ${n}: ${file} is not in this checkout (project manifest not shipped) — equivalence NOT checked`); continue; }
     let before;
     try { before = execFileSync("git", ["show", `${MIGRATION_BASE}:${file}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 1 << 26 }); }
     catch { console.log(`  - SKIP ${n}: ${MIGRATION_BASE}:${file} is not reachable in this checkout (shallow clone?) — equivalence NOT checked`); continue; }
     const old = JSON.parse(before), now = JSON.parse(readFileSync(file, "utf8"));
+    if (n === "dx") { applyDxPlanGateToBaseline(old, now); applyDxCommerceToBaseline(old); applyDxWorkerAfterToBaseline(old, "commerce", "workforce"); applyDxWorkerAfterToBaseline(old, "workforce", "vision"); }
     expect(now.channel_groups?.length > 0 && now.ns === n && now.strict === false && now.closed === old.closed,
       `${n}: uses channel_groups, keeps ns, strict:false and closed`, { groups: now.channel_groups?.length, strict: now.strict });
     expect(!Object.hasOwn(now, "extends"), `${n}: does not use extends`);

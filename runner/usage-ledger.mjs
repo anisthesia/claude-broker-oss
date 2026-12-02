@@ -363,7 +363,7 @@ export function scanSessionOutput(text) {
 
 // Every reason watchdog.sh record_session_cost passes; done-idle covers both the post-result grace end and
 // the headless orchestrator idle end (WATCHDOG_ORCH_IDLE_S), which the watchdog books as DONE_IDLE too.
-export const END_REASONS = new Set(["timeout", "kill-rotation", "crash", "rate-limited", "no-result", "done-idle"]);
+export const END_REASONS = new Set(["timeout", "kill-rotation", "crash", "rate-limited", "transient", "no-result", "done-idle"]);
 
 // prices: loadPrices() output, or a function returning it; consulted only when there is no result event.
 export function buildWatchdogRow({ text, ns, worker, model, exitCode, startedAt, endedAt, endReason = null, prices = null }) {

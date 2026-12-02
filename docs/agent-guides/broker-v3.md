@@ -20,6 +20,15 @@ Reference: `docs/protocol-v3.md` in the claude-broker repo.
 - At 150k tokens of context post a `type: status` with `body.handoff_notes` and exit; the replacement resumes.
 - Workers and reviewers have no `purge_channel`. A call to a tool outside your profile
   returns "not available to role"; do not retry it, post an `ask` instead.
+- Report broker problems (a bug: tool error, wrong result, lost message, watchdog misbehaviour; an issue: confusing
+  behaviour, missing doc; or a suggestion) with one `send_message` of `type: broker-feedback` to channel
+  `cb-orchestrator`: one report per problem, error text and message ids in `evidence`. Keep working: do not block on
+  it, expect no reply. Broker, watchdog and protocol problems only, never your project's own bugs.
+  `send_message(channel="cb-orchestrator", sender="<you>", content='{"type": "broker-feedback", "task_id": "<ns>-feedback-2026-11-14-lost-msg",
+  "from": "<you>", "to": "orchestrator", "subject": "wait_for_messages skips a message",
+  "body": {"kind": "bug", "ns": "<ns>", "severity": "high", "tool": "wait_for_messages", "details": "what happened",
+  "evidence": "error text, ids", "workaround": "optional"}}')`; `kind` is bug|issue|suggestion, `severity` low|medium|high
+  is required for a bug, `details` and `evidence` are at most 2000 characters.
 
 ### Worker
 ```

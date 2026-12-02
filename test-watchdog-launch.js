@@ -81,6 +81,7 @@ if [[ "\${1:-}" == "--help" ]]; then echo "  --strict-mcp-config   Only use MCP 
   echo "cwd=$(pwd)"
   echo "argv=$*"
   echo "usageenv=\${RUNNER_USAGE_DIR:-<unset>}|\${WATCHDOG_USAGE_DIR:-<unset>}"
+  echo "path=$PATH"
   i=1; while [[ $i -le $# ]]; do
     if [[ "\${!i}" == "--mcp-config" ]]; then j=$((i+1)); echo "mcpcfg=\${!j}"; echo "mcpmode=$(stat -f %Lp "\${!j}" 2>/dev/null || stat -c %a "\${!j}")"; echo "mcpjson=$(cat "\${!j}")"; fi
     i=$((i+1))
@@ -293,6 +294,10 @@ async function main() {
     // ── 8. fleet ledger dir: WATCHDOG_USAGE_DIR through start_worker's tmux path ──
     console.log("\n[8] WATCHDOG_USAGE_DIR forwarded to a tmux watchdog and used for its ledger row");
     await usageDirChecks(tmp, call, fake, dump);
+
+    // ── 9. session PATH: ~/.local/bin, node dir, WATCHDOG_EXTRA_PATH appended ──
+    console.log("\n[9] session PATH gets $HOME/.local/bin, the node dir and WATCHDOG_EXTRA_PATH (append, dedupe, skip missing)");
+    await pathChecks(tmp, call, fake, dump);
   } finally {
     for (const ch of [INBOX, STATUS, TELEMETRY, `${NS}-rate-limits`]) await call("purge_channel", { channel: ch }).catch(() => {});
     rmSync(cursorFile, { force: true });
@@ -479,6 +484,44 @@ esac
 }
 
 // A scratch broker (own port, DB, workers config) whose WATCHDOG_BIN is a stub that dumps its env.
+async function pathChecks(tmp, call, fake, dump) {
+  const home = join(tmp, "path-home"), localBin = join(home, ".local", "bin"), extra = join(tmp, "path-extra"), dup = join(tmp, "path-dup");
+  for (const d of [localBin, extra, dup]) mkdirSync(d, { recursive: true });
+  const missing = join(tmp, "path-missing");
+  const inherited = `${dup}:${process.env.PATH}`;
+  const extraPath = `${extra}:${missing}:${dup}`;
+  rmSync(dump, { force: true });
+  await call("send_message", { channel: INBOX, sender: "orchestrator", content: JSON.stringify({ type: "task", task_id: `t9-${TAG}`, from: "orchestrator", to: "backend", subject: "fake 9" }) });
+  const res = await runWatchdog({ workDir: tmp, inbox: INBOX, env: { CLAUDE_BIN: fake, FAKE_DUMP: dump, FAKE_POST_STATUS: STATUS, HOME: home, PATH: inherited, WATCHDOG_EXTRA_PATH: extraPath } });
+  expect(res.code === 0, "watchdog exits 0", res.out.slice(-600));
+  const got = (parseDump(dump).path || "").split(":");
+  const inh = inherited.split(":");
+  expect(inh.every((e, i) => got[i] === e), "inherited PATH entries come first, in order", got.join(":"));
+  const tail = got.slice(inh.length);
+  expect(tail[0] === localBin, "$HOME/.local/bin (fixture HOME) appended first", tail.join(":"));
+  expect(got.filter(e => e === localBin).length === 1 && got.filter(e => e === extra).length === 1, ".local/bin and the WATCHDOG_EXTRA_PATH dir present exactly once", got.join(":"));
+  expect(got.filter(e => e === dup).length === 1, "an EXTRA_PATH dir already on PATH is not duplicated", got.join(":"));
+  expect(!got.includes(missing), "a nonexistent EXTRA_PATH dir is skipped", got.join(":"));
+  // A launchd-style bare PATH without node: the NODE_BIN dir is appended for the session.
+  rmSync(dump, { force: true });
+  await call("send_message", { channel: INBOX, sender: "orchestrator", content: JSON.stringify({ type: "task", task_id: `t9b-${TAG}`, from: "orchestrator", to: "backend", subject: "fake 9b" }) });
+  const res2 = await runWatchdog({ workDir: tmp, inbox: INBOX, env: { CLAUDE_BIN: fake, FAKE_DUMP: dump, FAKE_POST_STATUS: STATUS, HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", NODE_BIN: process.execPath, WATCHDOG_EXTRA_PATH: "" } });
+  const got2 = (parseDump(dump).path || "").split(":");
+  expect(res2.code === 0 && got2.slice(0, 4).join(":") === "/usr/bin:/bin:/usr/sbin:/sbin" && got2.includes(dirname(process.execPath)) && got2.includes(localBin),
+    "bare launchd PATH: the resolved NODE_BIN dir and .local/bin are appended", got2.join(":") + "\n" + res2.out.slice(-400));
+  expect(/session PATH \+= /.test(res.out), "watchdog logs the dirs it added", res.out.slice(-600));
+  // runner/orchestrator-service.sh plist applies the same rule to its launchd PATH
+  const plist = await new Promise((resolve) => {
+    const p = spawn("bash", [join(ROOT, "runner", "orchestrator-service.sh"), "plist", "cb"], { env: { ...process.env, HOME: home, WATCHDOG_EXTRA_PATH: extraPath, VERIFY_NODE_BIN: process.execPath } });
+    let out = ""; p.stdout.on("data", d => { out += d; }); p.on("exit", () => resolve(out));
+  });
+  const pp = ((plist.match(/<key>PATH<\/key><string>([^<]*)<\/string>/) || [])[1] || "").split(":");
+  expect(pp.slice(0, 4).join(":") === "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", "plist PATH keeps the base dirs first", pp.join(":"));
+  expect(pp.includes(localBin) && pp.includes(extra) && pp.includes(dup) && pp.includes(dirname(process.execPath)) && !pp.includes(missing),
+    "plist PATH adds .local/bin, the node dir and EXTRA_PATH dirs, skips the missing one", pp.join(":"));
+  expect(new Set(pp).size === pp.length, "plist PATH has no duplicates", pp.join(":"));
+}
+
 async function spawnEnvCheck(tmp) {
   const dir = join(tmp, "spawn-env"); mkdirSync(dir);
   const stub = join(dir, "stub-watchdog");

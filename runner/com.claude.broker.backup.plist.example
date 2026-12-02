@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Nightly online backup of the broker DB (docs/DEPLOYMENT.md §6): runs runner/backup-db.sh at 03:30 local.
+  The script reads DB_PATH from the checkout's .env (only that line) and writes backups/broker-YYYY-MM-DD.db.gz,
+  keeping the newest 14. It holds no secret. Replace CHANGE-ME with the checkout's path, then (a human step):
+    sed "s#/Users/CHANGE-ME/claude-broker-oss#$PWD#g" runner/com.claude.broker.backup.plist.example \
+      > ~/Library/LaunchAgents/com.claude.broker.backup.plist
+    plutil -lint ~/Library/LaunchAgents/com.claude.broker.backup.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.claude.broker.backup.plist
+  Run once now: launchctl kickstart gui/$(id -u)/com.claude.broker.backup
+  A Mac asleep at 03:30 runs the job when it wakes (StartCalendarInterval coalesces missed runs).
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.claude.broker.backup</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/CHANGE-ME/claude-broker-oss/runner/backup-db.sh</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/CHANGE-ME/claude-broker-oss</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin</string>
+    <key>BACKUP_KEEP</key>
+    <string>14</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/CHANGE-ME/claude-broker-oss/worker-logs/backup-db.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/CHANGE-ME/claude-broker-oss/worker-logs/backup-db.err.log</string>
+</dict>
+</plist>

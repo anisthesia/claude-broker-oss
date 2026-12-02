@@ -26,8 +26,9 @@
 // must be that worker's: a result posted by someone else is an error (exit 1), not a silent no-op.
 //
 // The broker (GET /verifications/pending) picks the candidates: the latest result per task with
-// body.commits (or with no commits and a summary starting PASS: verified at the worker branch HEAD,
-// origin/<branch> first, and that sha is recorded), not yet verified, whose first dispatch in a namespace inbox at or before the result
+// body.commits (or with no commits and a summary starting PASS: verified at the sha the body says it tested —
+// the broker's tested_sha from body.sha_tested | head_sha | tested_ref — if that sha is on main or a worker/* ref, else
+// one ENV "tested-ref" check, tested-ref-unreachable / tested-ref-unknown, nothing checked out; never at a branch HEAD), not yet verified, whose first dispatch in a namespace inbox at or before the result
 // was stored with a credential-bound orchestrator of the namespace as sender and has checks[]. That sender is the DB
 // column, and it counts only in a namespace listed in the broker's ORCHESTRATOR_TRUST_NAMESPACES: there every
 // orchestrator name ('orchestrator' plus each manifest worker with role orchestrator, e.g. dx-orch) needs
@@ -41,13 +42,15 @@
 // spawns a watchdog or runner must not book rows in the fleet usage ledger) and other credentials
 // (ANTHROPIC_*, CLAUDE_CODE_*, *_API_KEY, *_SECRET, *_TOKEN) removed, and the
 // worktree is removed afterwards. A check passes iff it exits 0 within its timeout; pass_condition
-// is prose and is recorded, not evaluated.
+// is prose and is recorded, read only by conditionKind: only a condition that explicitly expects a failing run (a red
+// spec), or a check with expect: 'fail', turns that check's exit into SKIP 'unverifiable: …', never FAIL; every other
+// condition (naming success, prose the verifier cannot evaluate, or empty) stays strict: exit 0 PASS, else FAIL.
 // A failing check whose full output (not only the tail) shows the verifier's environment, not the commit, as
 // the cause is posted status ENV with env_reason (classifyEnv): node-abi (ERR_DLOPEN_FAILED on a node_modules .node file),
 // syntax-error (exit 2, bash: -c: … and bash -n agrees — the dispatch's own command line does not parse), command-not-found
 // (exit 127/126 from the check's own shell for a word of the check line that is really absent: a command, a program or
 // interpreter path, a script's shebang interpreter; or a workspace package of the worktree that is not installed — the
-// tail names which), cross-branch (a run-tests summary whose
+// tail names which), unprovisioned (see unprovisioned: a workspace package without node_modules), cross-branch (a run-tests summary whose
 // only non-PASS suites are MISSING and absent at main's tip too). The broker stores a run whose non-PASS checks
 // are all ENV as verified null; one real FAIL makes it false.
 // Branch rule: the sha must be an ancestor of the candidate's branch (the broker's, never the result body's:
@@ -70,7 +73,9 @@
 // worktree, after checkout and before any check, under --setup-timeout-s (VERIFY_SETUP_TIMEOUT_S, default 600), with
 // the checks' scrubbed env plus VERIFY_REPO (--repo), VERIFY_WORKTREE and VERIFY_SHA; the --node / VERIFY_NODE_BIN
 // node, else the verifier's own, heads its PATH. It installs the worktree's own dependencies, so root node_modules
-// is then not borrowed; without it (cb) nothing changes. A non-zero exit or a timeout runs no check: each dispatch
+// is then not borrowed; without it (cb) nothing changes, except that a pnpm/JS workspace (pnpm-workspace.yaml,
+// pnpm-lock.yaml or package.json workspaces) logs one WARN per verification and heads each check's tail with it: its
+// packages have no node_modules, and a check failing on that is ENV (classifyEnv, unprovisioned workspace), not FAIL. A non-zero exit or a timeout runs no check: each dispatch
 // check is posted ENV setup-failed with the setup's tail (verified null, retried like any ENV), never a FAIL against
 // the worker. A passed setup's last lines head every check's tail. Trust: the setup runs with the verifier's
 // privileges, outside the guardrail hook, so it is read only from this process's argv and env, i.e. the launchd
@@ -89,10 +94,10 @@
 // stdout: one JSON line {verified: [{task_id, result_id, verified, checks}], skipped: [...]}.
 
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, existsSync, symlinkSync, mkdirSync, readdirSync, realpathSync, readFileSync, writeFileSync, unlinkSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, symlinkSync, mkdirSync, readdirSync, realpathSync, readFileSync, writeFileSync, unlinkSync, statSync, lstatSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir, homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const args = process.argv.slice(2);
@@ -145,6 +150,34 @@ async function broker(method, path, body) {
     throw new Error(`${method} ${path} → 403: this namespace needs the verifier credential (VERIFIER_TOKEN ${VERIFIER_TOKEN ? "does not match" : "is unset"}) — ${text.slice(0, 200)}`);
   if (!res.ok) throw new Error(`${method} ${path} → ${res.status} ${text.slice(0, 300)}`);
   return JSON.parse(text);
+}
+
+// A verifier newer than the broker can emit an env_reason the broker does not list yet (dx #260436: db-unreachable,
+// broker ENV_REASONS without it): POST /verifications answers 400 "an ENV check needs env_reason a|b|…", the result is
+// never stored, the cursor never passes it and every pass re-runs its setup and checks (18 times in 1h). On that exact
+// 400, each ENV check whose reason the broker's list lacks is re-posted once as `unprovisioned` (else `setup-failed`,
+// else the list's first): still ENV, so verified stays null and the result is retried like any ENV, never a FAIL.
+// The real reason heads the tail ("[verify] env_reason X unknown to this broker …"). Any other error is thrown as before.
+const UNKNOWN_ENV_REASON = /→ 400 \{"error":"an ENV check needs env_reason ([a-z|-]+)"\}/;
+async function postVerification(body, c) {
+  try { return await broker("POST", "/verifications", body); }
+  catch (e) {
+    const m = UNKNOWN_ENV_REASON.exec(e.message);
+    if (!m) throw e;
+    const known = m[1].split("|");
+    const fallback = ["unprovisioned", "setup-failed"].find(r => known.includes(r)) || known[0];
+    const unknown = new Set();
+    const checks = body.checks.map(k => {
+      if (k.status !== "ENV" || known.includes(k.env_reason)) return k;
+      unknown.add(k.env_reason);
+      const note = `[verify] env_reason ${k.env_reason} unknown to this broker — posted as ${fallback}\n`;
+      const t = k.tail || "";
+      return { ...k, env_reason: fallback, tail: note + (note.length + t.length > TAIL_CHARS ? t.slice(-(TAIL_CHARS - note.length)) : t) };
+    });
+    if (!unknown.size) throw e;
+    log(`WARN: ${c.task_id} #${c.result_id}: the broker does not know env_reason ${[...unknown].join(", ")} (it lists ${m[1]}) — re-posting as ${fallback}; add ${[...unknown].join(", ")} to ENV_REASONS in lib/tools/sprint.js`);
+    return broker("POST", "/verifications", { ...body, checks });
+  }
 }
 
 const git = (...a) => spawnSync("git", ["-C", REPO, ...a], { encoding: "utf8" });
@@ -218,12 +251,189 @@ function installed(name, dir, root) {
     if (d === root || dirname(d) === d) return false;
   }
 }
+// Whether bash cannot find command x in env (cwd = the check's). stdin is ignored, as for the check itself: with a
+// pipe or socket on stdin (Node's spawnSync default) macOS bash 3.2 believes rshd started it and sources ~/.bashrc,
+// whose PATH additions (~/.local/bin) then make the probe find a binary the check could not (dx verification 780:
+// 'bash: terraform: command not found' exit 127 posted FAIL).
+const PROBE_STDIO = ["ignore", "pipe", "pipe"];
+const cmdAbsent = (x, cwd, env) =>
+  spawnSync("bash", ["-c", 'command -v -- "$1" >/dev/null', "_", x], { cwd, env, encoding: "utf8", stdio: PROBE_STDIO }).status !== 0;
 const pkgName = (spec) => spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0];
 // Shell error lines the check's own bash -c prints for its command line (a script's errors carry the script's name).
-const SH_CNF = /^bash: (?:line \d+: )?(\S+): command not found$/gm;
-const SH_NOENT = /^bash: (?:line \d+: )?(\S+): No such file or directory$/gm;
-const SH_BADINT = /^bash: (?:line \d+: )?(\S+): (\S+): bad interpreter: No such file or directory$/gm;
+// bash prefixes them with its argv0: "bash", or a path when it was started by one ("/bin/bash: pnpm: command not
+// found", the form dx saw for a missing package manager) — both are the shell, not a script.
+const SH = String.raw`^(?:/\S*/)?bash: (?:line \d+: )?`;
+const SH_CNF = new RegExp(String.raw`${SH}(\S+): command not found$`, "gm");
+const SH_NOENT = new RegExp(String.raw`${SH}(\S+): No such file or directory$`, "gm");
+const SH_BADINT = new RegExp(String.raw`${SH}(\S+): (\S+): bad interpreter: No such file or directory$`, "gm");
 const NODE_NOMOD = /\bCannot find (?:module|package) '([^'\n]+)'/g;
+
+// Unprovisioned workspace (a pnpm/JS monorepo verified without VERIFY_SETUP: the borrowed root node_modules has no
+// package-level node_modules). Two signals, both required: the output names a module or bin, and the worktree proves
+// it absent — a workspace member (the root, plus package.json `workspaces` / pnpm-workspace.yaml `packages` globs, at
+// depth ≤ 3) that declares dependencies, has no node_modules dir of its own, and does not have that module/bin installed
+// at or above it. The miss is attributed only to the package the output names (a turbo "<pkg>:<task>: " or pnpm
+// "<dir> <script>: " line prefix, or a path under the package dir near the error), else to the root; never to some other
+// package that merely declares the name. A provisioned worktree has node_modules in every package with dependencies,
+// so none of this fires there and a real failure stays FAIL.
+function memberGlobs(root) {
+  const pats = [];
+  try {
+    const w = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).workspaces;
+    const list = Array.isArray(w) ? w : Array.isArray(w?.packages) ? w.packages : [];
+    pats.push(...list.filter(x => typeof x === "string"));
+  } catch {}
+  try {
+    let inPk = false;
+    for (const line of readFileSync(join(root, "pnpm-workspace.yaml"), "utf8").split("\n")) {
+      if (/^packages:\s*(#.*)?$/.test(line)) { inPk = true; continue; }
+      if (!inPk) continue;
+      if (/^\S/.test(line)) break;
+      const m = line.match(/^\s*-\s*(['"]?)(.+?)\1\s*(#.*)?$/);
+      if (m) pats.push(m[2]);
+    }
+  } catch {}
+  const re = (g) => new RegExp("^" + g.replace(/^\.\//, "").replace(/\/+$/, "").split(/(\*\*\/?|\*)/).map(t =>
+    t === "**" || t === "**/" ? ".*" : t === "*" ? "[^/]*" : t.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("") + "$");
+  const inc = pats.filter(p => !p.startsWith("!")).map(re), exc = pats.filter(p => p.startsWith("!")).map(p => re(p.slice(1)));
+  return (rel) => rel === "." || (inc.some(r => r.test(rel)) && !exc.some(r => r.test(rel)));
+}
+function workspaceDirs(root) {
+  const pkgs = [];
+  const member = memberGlobs(root);
+  const walk = (dir, depth) => {
+    if (pkgs.length >= 200) return;
+    try {
+      const j = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      const deps = new Set([...Object.keys(j.dependencies || {}), ...Object.keys(j.devDependencies || {})]);
+      const scripts = Object.values(j.scripts || {}).filter(v => typeof v === "string");
+      const rel = relative(root, dir) || ".";
+      if (member(rel)) pkgs.push({ dir, rel, name: typeof j.name === "string" ? j.name : "", deps, scripts });
+    } catch {}
+    if (depth >= 3) return;
+    let ents = []; try { ents = readdirSync(dir, { withFileTypes: true }); } catch {}
+    for (const e of ents) if (e.isDirectory() && e.name !== "node_modules" && !e.name.startsWith(".")) walk(join(dir, e.name), depth + 1);
+  };
+  walk(root, 0);
+  return pkgs;
+}
+// Whether bin x is in a node_modules/.bin at or above dir (inside root).
+function binInstalled(x, dir, root) {
+  for (let d = dir; ; d = dirname(d)) {
+    if (existsSync(join(d, "node_modules", ".bin", x))) return true;
+    if (d === root || dirname(d) === d) return false;
+  }
+}
+// A nested shell's "command not found" (pnpm/npm run scripts with sh -c, turbo-prefixed or not) and pnpm's own form.
+const NESTED_CNF = /(?:^|\s)(?:sh|bash|zsh|\/bin\/sh)(?:: line \d+)?: (?:line \d+: )?([\w.@+-]+): (?:command )?not found\s*$/gm;
+const PNPM_CNF = /\bCommand "([\w.@+-]+)" not found\b/g;
+const TS_NODE_TYPES = /\berror TS(?:2580|2591)\b/;
+const PNPM_NO_NM = /^(.*)Local package\.json exists, but node_modules missing/m;
+const UNPROV_MAX = 20;
+function unprovisioned(out, cwd, env) {
+  if (!cwd) return null;
+  let ws = null, pk = null;
+  const bare = () => (pk ??= (ws ??= workspaceDirs(cwd)).filter(p => p.deps.size && !existsSync(join(p.dir, "node_modules"))));
+  const roots = [...new Set([cwd, (() => { try { return realpathSync(cwd); } catch { return cwd; } })()])];
+  const esc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // The member(s) the output names at index i: the line's turbo/pnpm prefix, else the deepest member whose dir appears as
+  // a path within a few lines of it (pnpm "> pkg@v script <dir>" header, require stack, TS file path); else the root.
+  const named = (i) => {
+    const ls = out.lastIndexOf("\n", i) + 1, line = out.slice(ls, i);
+    const toks = [line.match(/^(\S+?):[\w:.-]+:\s/)?.[1], line.match(/^(\S+) [\w:.-]+:\s/)?.[1]].filter(Boolean);
+    const byPre = ws.filter(p => toks.some(t => t === p.name || t === p.rel));
+    if (byPre.length) return byPre;
+    let a = ls; for (let k = 0; k < 6 && a > 0; k++) a = out.lastIndexOf("\n", a - 2) + 1;
+    // An unprefixed line under pnpm's run header "> <name>@<version> <script> [<dir>]": the nearest header above names it.
+    const hdr = [...out.slice(a, ls).matchAll(/^> ((?:@[^\s@/]+\/)?[^\s@]+)@\S* \S/gm)].pop()?.[1];
+    const byHdr = hdr ? ws.filter(p => p.name === hdr) : [];
+    if (byHdr.length) return byHdr;
+    let b = i; for (let k = 0; k < 16 && b >= 0; k++) b = out.indexOf("\n", b + 1);
+    const win = out.slice(a, b < 0 ? out.length : b);
+    const under = (p) => p.rel !== "." && (roots.some(r => new RegExp(`${esc(join(r, p.rel))}(?=[\\/\\s:'"),]|$)`, "m").test(win)) ||
+      new RegExp(`(?:^|[\\s'"(\\[])(?:\\./)?${esc(p.rel)}/`, "m").test(win));
+    const hits = ws.filter(under).sort((x, y) => y.rel.length - x.rel.length);
+    if (hits.length) return [hits[0]];
+    return ws.filter(p => p.rel === ".");
+  };
+  const hit = (p, why) => ({ reason: "unprovisioned", detail: `unprovisioned workspace: ${p.rel} has no node_modules (${why})` });
+  const seen = new Set();
+  for (const m of [...out.matchAll(NESTED_CNF), ...out.matchAll(PNPM_CNF)]) {
+    const x = m[1], at = m.index + (m[0].length - m[0].trimStart().length);
+    if (seen.has(x) || seen.size >= UNPROV_MAX) continue;
+    seen.add(x);
+    if (!bare().length) return null;
+    if (!cmdAbsent(x, cwd, env)) continue;
+    const p = named(at).find(p => pk.includes(p) && p.scripts.some(sc => sc.split(/[\s;&|()'"`]+/).includes(x)) && !binInstalled(x, p.dir, cwd));
+    if (p) return hit(p, `${x}: command not found`);
+  }
+  // name → index of its first mention; attributed to the member the output names there (see named).
+  const modules = new Map();
+  for (const m of out.matchAll(NODE_NOMOD)) {
+    const spec = m[1];
+    if (spec.startsWith(".") || spec.startsWith("/") || spec.startsWith("node:")) continue;
+    if (!modules.has(pkgName(spec))) modules.set(pkgName(spec), m.index);
+    if (modules.size >= UNPROV_MAX) break;
+  }
+  const tn = out.search(TS_NODE_TYPES);
+  if (tn >= 0 && !modules.has("@types/node")) modules.set("@types/node", tn);
+  for (const [name, i] of modules) {
+    if (!bare().length) return null;
+    const p = named(i).find(p => pk.includes(p) && p.deps.has(name) && !installed(name, p.dir, cwd));
+    if (p) return hit(p, `declared ${name} is not installed`);
+  }
+  const w = out.match(PNPM_NO_NM);
+  if (w && bare().length) {
+    const p = named(w.index + w[1].length).find(p => pk.includes(p) && [...p.deps].some(d => !installed(d, p.dir, cwd)));
+    if (p) return hit(p, "pnpm: node_modules missing");
+  }
+  return null;
+}
+
+// Database unreachable (env_reason db-unreachable): the verifier has no database to
+// give a suite that needs one. dx @acme/db (#236000 @cba11d87) exits 1 in 2s: vitest globalSetup connects to
+// DATABASE_URL, else the repo-root .env (gitignored, absent from the scratch checkout), else localhost:5432, where nothing
+// listens (the dev Postgres is on 5434) — "AggregateError [ECONNREFUSED] … connect ECONNREFUSED 127.0.0.1:5432", then
+// "Tests  no tests". All three required, else FAIL: (1) a refused connect to a loopback database port (Postgres
+// 5432-5439, MySQL 3306, Redis 6379, MongoDB 27017) or Prisma P1001 "Can't reach database server at `<loopback>:<port>`";
+// (2) no test ran — no runner count of passed/failed tests (vitest/jest "Tests …N failed|passed", node:test "tests N"),
+// so a suite whose tests ran and failed stays FAIL; (3) a probe from here finds that port refused right now.
+const DB_PORTS = new Set([3306, 6379, 27017, 5432, 5433, 5434, 5435, 5436, 5437, 5438, 5439]);
+const LOOPBACK = String.raw`(127\.0\.0\.1|::1|\[::1\]|localhost)`;
+const DB_REFUSED = new RegExp(String.raw`\bconnect ECONNREFUSED ${LOOPBACK}:(\d+)\b`, "g");
+const PRISMA_P1001 = new RegExp(String.raw`\bP1001\b[^\n]*Can't reach database server at \`${LOOPBACK}:(\d+)\``, "g");
+const TESTS_RAN = /^\s*(?:Tests:?\s+(?:[^\n]*\D)?\d+ (?:failed|passed)\b|[ℹ#] tests [1-9])/m;
+const portRefused = (host, port) => spawnSync(process.execPath, ["-e",
+  `const s=require("net").connect({host:process.argv[1],port:+process.argv[2]});s.setTimeout(2000);` +
+  `s.on("connect",()=>process.exit(1));s.on("timeout",()=>process.exit(2));s.on("error",e=>process.exit(e.code==="ECONNREFUSED"?0:2))`,
+  host.replace(/^\[|\]$/g, ""), String(port)], { encoding: "utf8", stdio: PROBE_STDIO, timeout: 5000 }).status === 0;
+function dbUnreachable(out) {
+  if (TESTS_RAN.test(out)) return null;
+  const seen = new Set();
+  for (const m of [...out.matchAll(PRISMA_P1001), ...out.matchAll(DB_REFUSED)]) {
+    const host = m[1], port = Number(m[2]), key = `${host}:${port}`;
+    if (seen.has(key) || seen.size >= 4) continue;
+    seen.add(key);
+    if (!m[0].includes("P1001") && !DB_PORTS.has(port)) continue;
+    if (portRefused(host, port))
+      return { reason: "db-unreachable", detail: `${key} refused, no test ran (give the verifier a database: DATABASE_URL in its env, or VERIFY_SETUP)` };
+  }
+  return null;
+}
+
+// turbo without its package manager (dx #248081): turbo 2.x resolves the binary named by the root package.json
+// `packageManager` on PATH before it runs any task; when it cannot, it prints its own top-level miette error
+// "  x Unable to find package manager binary: cannot find binary path" (× on a unicode terminal) and exits 1 — not 127, so
+// the shell checks above miss it. Matched only as turbo's own line (nothing but whitespace before the x/×, so a task's
+// "<pkg>:<task>: " output does not count) and only when no turbo task ran (no "Tasks: N successful" summary).
+const TURBO_NO_PM = /^[ \t]*[x×][ \t]+Unable to find package manager binary\b[^\n]*$/m;
+const TURBO_TASKS_RAN = /^\s*Tasks:\s+\d+ successful\b/m;
+function turboNoPm(out, cwd) {
+  if (!TURBO_NO_PM.test(out) || TURBO_TASKS_RAN.test(out)) return null;
+  let pm = null;
+  try { pm = String(JSON.parse(readFileSync(join(cwd || ".", "package.json"), "utf8")).packageManager || "").split("@")[0] || null; } catch {}
+  return { reason: "command-not-found", detail: `turbo cannot find the package manager binary${pm ? ` (${pm}, from packageManager)` : ""}: put it on the verifier's PATH` };
+}
 
 // Text is only a candidate; the shell's own exit status plus a probe of the verifier's environment decide, so a test
 // that prints one of these lines (and exits 1, or names something that does exist) stays FAIL.
@@ -232,19 +442,24 @@ const NODE_NOMOD = /\bCannot find (?:module|package) '([^'\n]+)'/g;
 //     `command -v` cannot find in the check's env; or (detail in the tail) exit 127 `bash: X: No such file or directory`
 //     for a path X of the check line that does not exist; exit 126 `bash: X: I: bad interpreter` for a script X of the
 //     check line whose interpreter I does not exist; or `Cannot find module|package 'P'` (MODULE_NOT_FOUND /
-//     ERR_MODULE_NOT_FOUND) for a workspace package P of the worktree that is not installed in it.
+//     ERR_MODULE_NOT_FOUND) for a workspace package P of the worktree that is not installed in it; or, any non-zero
+//     exit, env_reason unprovisioned (see unprovisioned): a nested `sh: X: command not found` for a bin X a package
+//     script uses, TS2307/Cannot find module 'P' for a declared dependency P, TS2580/TS2591 with @types/node declared,
+//     or pnpm's "Local package.json exists, but node_modules missing" — each only where that package has no
+//     node_modules and the bin/module is absent at and above it (detail "unprovisioned workspace: <dir> …");
+//     or, any non-zero exit, turbo's own "x Unable to find package manager binary" with no task run (see turboNoPm).
+//   db-unreachable: see dbUnreachable — a refused loopback DB port, no test ran, probe agrees.
 // → { reason, detail } or null. cwd/env: the check's (worktree, stripped env); when absent the probes run in ours.
 function classifyEnv(run, out, exitCode, cwd, env) {
   if (DLOPEN_ABI.test(out) && /\bERR_DLOPEN_FAILED\b/.test(out)) return { reason: "node-abi" };
-  if (exitCode === 2 && /^bash: -c: (?:line \d+: )?syntax error/m.test(out) && spawnSync("bash", ["-n", "-c", run], { encoding: "utf8" }).status !== 0)
+  if (exitCode === 2 && /^bash: -c: (?:line \d+: )?syntax error/m.test(out) && spawnSync("bash", ["-n", "-c", run], { encoding: "utf8", stdio: PROBE_STDIO }).status !== 0)
     return { reason: "syntax-error" };
   const words = runWords(run);
-  const opts = { cwd, env, encoding: "utf8" };
   const at = (p) => cwd ? join(cwd, p) : p;
   if (exitCode === 127) {
     for (const m of out.matchAll(SH_CNF)) {
       const x = m[1];
-      if (words.has(x) && !x.includes("/") && spawnSync("bash", ["-c", 'command -v -- "$1" >/dev/null', "_", x], opts).status !== 0)
+      if (words.has(x) && !x.includes("/") && cmdAbsent(x, cwd, env))
         return { reason: "command-not-found", detail: `command not found: ${x}` };
     }
     for (const m of out.matchAll(SH_NOENT)) {
@@ -270,6 +485,11 @@ function classifyEnv(run, out, exitCode, cwd, env) {
       if (ws.has(name) && !installed(name, cwd, cwd)) return { reason: "command-not-found", detail: `workspace package not installed: ${name}` };
     }
   }
+  if (exitCode !== 0) { const t = turboNoPm(out, cwd); if (t) return t; }
+  const u = exitCode !== 0 ? unprovisioned(out, cwd, env) : null;
+  if (u) return u;
+  const d = exitCode !== 0 ? dbUnreachable(out) : null;
+  if (d) return d;
   const i = out.lastIndexOf("[run-tests] summary");
   if (i >= 0) {
     const rows = out.slice(i).split("\n").slice(1).filter(l => /^ {2}\S/.test(l)).map(l => l.trim().split(/\s+/));
@@ -281,7 +501,46 @@ function classifyEnv(run, out, exitCode, cwd, env) {
   }
   return null;
 }
-export { classifyEnv };
+export { classifyEnv, unprovisioned, linkNodeModules };
+
+// conditionKind(pass_condition): how far the verifier may read a check's exit code against its prose condition.
+//   success          empty, or names a passing run anywhere (pass/green/clean/ok/succeed, exit 0, no|0 errors|failures,
+//                    does not fail, no node:crypto error …)
+//   expects-failure  no success wording, but a failing run is the point (fail/red/non-zero/exit 1/errors, or a negated
+//                    success word: 'does not pass'), e.g. a red spec 'only the new option-B specs fail; list them' (dx #225920)
+//   prose            neither (e.g. 'compiles', '260/260', 'only owned files', 'list them')
+// Only expects-failure, or checks[].expect === 'fail', softens: runCheck turns its exit into SKIP 'unverifiable: …'
+// (verificationVerdict ignores SKIP, so the ledger lists it under verification_skipped, never verification_failed /
+// 'harness failed'). success and prose are strict, exit 0 PASS and anything else FAIL: about half of live conditions
+// are prose ('compiles', '100% branches', 'dist/main.js emitted'), and softening them let red runs verify (cb-status
+// #226847). It never touches ENV, a timeout or a signal kill.
+const CK_NEG = String.raw`(?:no|not|0|zero|without|never|none|nothing|cannot|can't|doesn't|don't|didn't|won't|isn't|aren't|shouldn't|must not)`;
+// Up to two tokens between the negation and the matched word. A token is any run without whitespace or a clause
+// separator (, ;), so punctuated names count: 'no node:crypto error', 'no @acme/api errors', 'no foo.bar() failures'.
+const CK_NEGATED = new RegExp(String.raw`(?:^|[^\w'])${CK_NEG}(?:\s+[^\s,;]+){0,2}\s*$`);
+const CK_SUCCESS = /\b(?:pass(?:es|ed|ing)?|green|clean|ok|okay|succeed(?:s|ed)?|success(?:ful(?:ly)?)?)\b|\bexit(?:s|ed)?(?:\s+with)?(?:\s+(?:code|status))?\s*(?:=\s*)?(?:0|zero)\b|\b(?<!non-?)(?:0|zero)[- ]exit\b|\breturns?\s+0\b|\brc\s*=\s*0\b|\b(?:no|0|zero|without)\s+(?:new\s+)?(?:warnings?|issues?|problems?|regressions?)\b/g;
+const CK_FAILURE = /\b(?:fail(?:s|ed|ing|ures?)?|red|non-?zero|errors?)\b|\bexit(?:s|ed)?(?:\s+with)?(?:\s+(?:code|status))?\s*(?:=\s*)?[1-9]\d*\b/g;
+function conditionKind(pc) {
+  const s = String(pc ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!s) return "success";
+  const negated = (m) => CK_NEGATED.test(s.slice(Math.max(0, m.index - 40), m.index));
+  let failure = false;
+  for (const m of s.matchAll(CK_SUCCESS)) { if (!negated(m)) return "success"; failure = true; }
+  for (const m of s.matchAll(CK_FAILURE)) { if (negated(m)) return "success"; failure = true; }
+  return failure ? "expects-failure" : "prose";
+}
+// The SKIP reason for a check whose exit the condition does not let the verifier judge, or null (status stands).
+function unverifiable(check, status, exitCode) {
+  const declared = String(check.expect ?? "").trim().toLowerCase() === "fail";
+  if (!declared && conditionKind(check.pass_condition) !== "expects-failure") return null;
+  if (!Number.isInteger(exitCode) || (status !== "FAIL" && status !== "PASS")) return null;
+  const pc = String(check.pass_condition ?? "").replace(/\s+/g, " ").trim();
+  const why = declared ? `unverifiable: check expects a failing run (expect: fail), exit ${exitCode}`
+    : `unverifiable: pass_condition expects a failing run, exit ${exitCode}`;
+  const r = `${why} ('${pc}')`;
+  return r.length <= 200 ? r : r.slice(0, 198) + "')"; // lib/tools/sprint.js SKIP_REASON_MAX
+}
+export { conditionKind, unverifiable };
 
 const tail = (s, lines = TAIL_LINES, chars = TAIL_CHARS) => chars > 0 ? s.split("\n").slice(-lines - 1).join("\n").trimEnd().slice(-chars) : "";
 
@@ -339,7 +598,7 @@ function failTail(out, blocks, chars) {
   const rest = room > 0 ? tail(out, Math.max(3, TAIL_LINES - head.length + 1), room) : "";
   return rest ? `${head.join("\n")}${sep}${rest}` : head.join("\n");
 }
-export { failTail };
+export { failTail, postVerification };
 
 // What a check may see of our environment: nothing that reaches the live broker or steers a watchdog,
 // no credentials (Anthropic / Claude Code / GitHub tokens, any *_API_KEY, *_SECRET, *_TOKEN), and none of
@@ -382,12 +641,14 @@ function runCheck(check, cwd, env, nodeLog) {
       const exit_code = Number.isInteger(code) ? code : null;
       const hit = !timedOut && exit_code !== 0 ? classifyEnv(check.run, out, exit_code, cwd, env) : null;
       const env_reason = hit?.reason ?? null;
-      const status = !timedOut && exit_code === 0 ? "PASS" : env_reason ? "ENV" : "FAIL";
+      let status = !timedOut && exit_code === 0 ? "PASS" : env_reason ? "ENV" : "FAIL";
+      const skip_reason = timedOut ? null : unverifiable(check, status, exit_code);
+      if (skip_reason) status = "SKIP";
       // A failed check keeps its failing-suite lines; the whole stored tail (node line + suffix too) stays within TAIL_CHARS.
       const suffix = timedOut ? `\n[verify] timed out after ${limit / 1000}s` : signal ? `\n[verify] killed by ${signal}` : "";
       const why = hit?.detail ? `\n[verify] ENV ${hit.reason}: ${hit.detail}`.slice(0, 300) : "";
       const t = status === "PASS" ? tail(out) : failTail(out, scan.blocks, TAIL_CHARS - nodeLog.length - why.length - 1 - suffix.length);
-      done({ name: check.name, status, ...(env_reason && { env_reason }), exit_code, ...(timedOut && { timed_out: true }), duration_ms: Date.now() - started,
+      done({ name: check.name, status, ...(env_reason && { env_reason }), ...(skip_reason && { skip_reason }), exit_code, ...(timedOut && { timed_out: true }), duration_ms: Date.now() - started,
              tail: `${nodeLog}${why}\n${t}${suffix}`.trim() });
     });
     child.on("error", (e) => { clearTimeout(timer); live.groups.delete(child.pid); done({ name: check.name, status: "FAIL", exit_code: null, duration_ms: Date.now() - started, tail: `${nodeLog}\n[verify] spawn failed: ${e.message}` }); });
@@ -472,25 +733,43 @@ function runSetup(scratch, sha, env) {
 
 // node_modules is untracked (a commit that tracks it is refused), so a fresh worktree has none: borrow the
 // repo's (worker worktree, else main). Not under --setup: there the setup installs the worktree's own.
-function linkNodeModules(scratch) {
-  if (existsSync(join(scratch, "node_modules"))) return;
+// A workspace (package.json `workspaces` / pnpm-workspace.yaml `packages`) also gets each member's node_modules, from
+// the same source dir as the root's, where the source has one and the scratch member has none: pnpm installs a
+// package's deps and bins in its own node_modules, so the root link alone left apps/* and packages/* without vitest,
+// zod or next (dx, 334 verifications). Root first. The scratch's members (its commit's layout) decide what is linked;
+// nothing is ever taken from the commit (the tracked-node_modules refusal runs before this). → the rels linked.
+const repoSources = () => {
   const top = git("rev-parse", "--show-toplevel").stdout.trim();
   const common = git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.trim();
-  for (const dir of [top, common && dirname(common)]) {
-    if (dir && existsSync(join(dir, "node_modules"))) { try { symlinkSync(join(dir, "node_modules"), join(scratch, "node_modules")); } catch {} return; }
-  }
+  return [top, common && dirname(common)];
+};
+function linkNodeModules(scratch, sources = repoSources()) {
+  const src = sources.find(dir => dir && existsSync(join(dir, "node_modules")));
+  if (!src) return [];
+  const linked = [];
+  const link = (rel) => {
+    const from = join(src, rel, "node_modules"), to = join(scratch, rel, "node_modules");
+    if (!existsSync(from)) return;
+    try { lstatSync(to); return; } catch {} // anything already there (even a dangling symlink) stays
+    try { symlinkSync(from, to); linked.push(rel); } catch {}
+  };
+  link(".");
+  for (const p of workspaceDirs(scratch)) if (p.rel !== ".") link(p.rel);
+  return linked;
 }
 
-// The commit to verify: the result's own sha, else (a result with no commits) the worker branch HEAD (verify()
-// falls back to the repo HEAD when worker/<sender> does not exist at all).
-function resolveSha(c) {
-  if (c.sha !== null || typeof c.branch !== "string" || !c.branch) return c.sha;
-  for (const ref of [`origin/${c.branch}`, c.branch]) {
-    const r = git("rev-parse", "--verify", "-q", `${ref}^{commit}`);
-    if (r.status === 0) return r.stdout.trim();
-  }
+// A pnpm or npm/yarn workspace (what needs VERIFY_SETUP to be provisioned) → a short description, else null.
+function jsWorkspace(dir) {
+  for (const f of ["pnpm-workspace.yaml", "pnpm-lock.yaml"]) if (existsSync(join(dir, f))) return `pnpm workspace (${f})`;
+  try { if (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).workspaces) return "JS workspace (package.json workspaces)"; } catch {}
   return null;
 }
+
+// Every main and worker/* ref in --repo (local and origin): a commitless result's tested sha must be on one of them.
+const trustedRefs = () => [
+  ...["origin/main", "main"].filter(ref => git("rev-parse", "--verify", "-q", `${ref}^{commit}`).status === 0),
+  ...git("for-each-ref", "--format=%(refname)", "refs/heads/worker/", "refs/remotes/origin/worker/").stdout.split("\n").filter(Boolean),
+];
 
 // The refs of a branch that resolve in --repo, origin/<branch> first.
 const refsOf = (branch) => [`origin/${branch}`, branch].filter(ref => git("rev-parse", "--verify", "-q", `${ref}^{commit}`).status === 0);
@@ -503,24 +782,27 @@ async function verify(c) {
   if (!hasBranch) log(`WARN: ${c.task_id} #${c.result_id}: the broker sent no branch (older than the branch rule) — not checking that ${c.sha} is on the sender's branch`);
   const branchRefs = hasBranch ? refsOf(c.branch) : [];
   const cited = c.sha !== null;
-  // A no-commit worker that never gets a worker/<sender> branch (retro, judge: they run in the shared checkout and
-  // never commit) verifies at --repo's HEAD, the checkout it runs in, and records the skipped commit check as one
-  // SKIP row (with skip_reason) ahead of the dispatch checks; the broker's verdict ignores it. A dispatch that names
-  // its own branch, or a sender whose branch exists, keeps the branch rule.
-  let skipCommit = null;
-  if (c.sha === null && c.branch) {
-    c.sha = resolveSha(c);
-    if (!c.sha && c.sender && c.branch === `worker/${c.sender}`) {
-      const head = git("rev-parse", "--verify", "-q", "HEAD^{commit}");
-      if (head.status === 0) {
-        c.sha = head.stdout.trim();
-        skipCommit = { name: "commit", status: "SKIP", skip_reason: `no-commit worker, no ${c.branch} branch: checks ran at the repo HEAD ${c.sha.slice(0, 12)}`.slice(0, 200),
-                     exit_code: null, tail: `[verify] commit: SKIP — no-commit worker, no branch (${c.branch} is not in ${REPO}, local or origin): checks ran at the repo HEAD ${c.sha.slice(0, 12)}` };
-        log(`${c.task_id} #${c.result_id}: no commits and no ${c.branch} — verifying the repo HEAD ${c.sha.slice(0, 12)} (commit check SKIP)`);
-      }
+  // A commitless result is verified at the sha its body says it tested (the broker's tested_sha: body.sha_tested |
+  // head_sha | tested_ref), never at a branch HEAD: a read-only qa run tests another worker's ref, so worker/<sender>
+  // HEAD is the wrong tree (dx-status #222682). That sha must be on main or some worker/* ref (it is not a citation of
+  // the sender's own work, so the branch and dispatch-time rules do not apply); otherwise, or with no tested sha at
+  // all, one ENV check "tested-ref" (env_reason tested-ref-unreachable or tested-ref-unknown) and nothing is checked out: the result stays unverified (null), never FAIL.
+  let tested = false;
+  if (c.sha === null) {
+    const envRef = (reason, msg) => [{ name: "tested-ref", status: "ENV", env_reason: reason, exit_code: null, tail: `${reason}: ${msg}` }];
+    const ts = typeof c.tested_sha === "string" && /^[0-9a-f]{7,40}$/i.test(c.tested_sha) ? c.tested_sha : null;
+    if (!ts) {
+      log(`${c.task_id} #${c.result_id}: no commits and no tested sha in the result — ENV tested-ref-unknown, nothing checked out`);
+      return envRef("tested-ref-unknown", `result has no commits and names no tested sha (body.sha_tested, head_sha or tested_ref) — nothing to check out; a commitless result is never verified at a branch HEAD`);
     }
-    if (!c.sha) return fail("commit", `result has no commits and branch ${c.branch} is not in ${REPO} (origin/${c.branch} or ${c.branch})`);
-    if (!skipCommit) log(`${c.task_id} #${c.result_id}: no commits in the result — verifying ${c.branch} HEAD ${c.sha.slice(0, 12)}`);
+    const r = git("rev-parse", "--verify", "-q", `${ts}^{commit}`);
+    const on = r.status === 0 ? trustedRefs().find(ref => git("merge-base", "--is-ancestor", r.stdout.trim(), ref).status === 0) : null;
+    if (!on) {
+      log(`${c.task_id} #${c.result_id}: tested sha ${ts} ${r.status === 0 ? "is on no main or worker/* ref" : "is not a commit"} in ${REPO} — ENV tested-ref-unreachable`);
+      return envRef("tested-ref-unreachable", `tested sha ${ts} ${r.status === 0 ? "is not an ancestor of main or any worker/* ref" : "is not a commit"} in ${REPO} — checks not run; re-verify with --result-id once it is pushed`);
+    }
+    c.sha = r.stdout.trim(); tested = true;
+    log(`${c.task_id} #${c.result_id}: no commits in the result — verifying its tested sha ${c.sha.slice(0, 12)} (on ${on})`);
   }
   if (typeof c.sha !== "string" || !/^[0-9a-f]{7,40}$/i.test(c.sha)) return fail("commit", `result has no valid body.commits[].sha (${JSON.stringify(c.sha)})`);
   const full = git("rev-parse", "--verify", "-q", `${c.sha}^{commit}`);
@@ -541,7 +823,7 @@ async function verify(c) {
   const nm = tree.stdout.split("\0").find(p => /(^|\/)node_modules$/i.test(p)); // dir, file or symlink; any case (macOS/Windows checkouts fold it onto the borrowed one)
   if (nm) return fail("node_modules", `refused: commit ${sha.slice(0, 12)} tracks ${nm} — node_modules is never taken from a commit`);
   // The sha must be on the sender's branch (or main): otherwise a worker could cite any passing commit.
-  if (hasBranch && !skipCommit) {
+  if (hasBranch && !tested) {
     const main = ["origin/main", "main"].filter(ref => git("rev-parse", "--verify", "-q", `${ref}^{commit}`).status === 0);
     const on = [...branchRefs, ...main].find(ref => git("merge-base", "--is-ancestor", sha, ref).status === 0);
     if (!on && !branchRefs.length)
@@ -568,8 +850,15 @@ async function verify(c) {
     const add = git("worktree", "add", "--detach", scratch, sha);
     if (add.status !== 0) return fail("checkout", `git worktree add ${sha} failed: ${(add.stderr || "").trim().slice(-500)}`);
     let setupLog = "";
-    if (!SETUP) linkNodeModules(scratch);
-    else {
+    if (!SETUP) {
+      const linked = linkNodeModules(scratch);
+      const ws = jsWorkspace(scratch);
+      if (ws) {
+        const pk = linked.filter(r => r !== ".").length;
+        log(`WARN: ${c.task_id} #${c.result_id}: ${ws} and VERIFY_SETUP is unset — node_modules borrowed from the repo (root${pk ? ` + ${pk} package${pk > 1 ? "s" : ""}` : " only"}); a check failing on a missing module/bin is ENV, set VERIFY_SETUP to verify for real`);
+        setupLog = `\n[verify] WARN: ${ws}, no VERIFY_SETUP — unprovisioned packages`;
+      }
+    } else {
       // The node a forced --node / VERIFY_NODE_BIN names, else ours, heads the setup's PATH (corepack lives beside it);
       // the probe below then picks the checks' node against what the setup installed.
       const setupNode = NODE_FLAG || NODE_ENV || process.execPath;
@@ -581,9 +870,8 @@ async function verify(c) {
       if (!s.ok) {
         // The namespace's provisioning failed, not the commit: every dispatch check is ENV setup-failed, none runs.
         const t = `${head}\n${tail(s.out, TAIL_LINES, TAIL_CHARS - head.length - s.suffix.length - 1)}${s.suffix}`.trim();
-        return [...(skipCommit ? [skipCommit] : []),
-                ...c.checks.map(check => ({ name: check.name, status: "ENV", env_reason: "setup-failed", exit_code: s.exit_code,
-                                            ...(s.timed_out && { timed_out: true }), duration_ms: s.duration_ms, tail: t }))];
+        return c.checks.map(check => ({ name: check.name, status: "ENV", env_reason: "setup-failed", exit_code: s.exit_code,
+                                            ...(s.timed_out && { timed_out: true }), duration_ms: s.duration_ms, tail: t }));
       }
       // A passed setup keeps a short tail in every check's tail (the checks' own output gets the rest of TAIL_CHARS).
       const ok = tail(s.out, 3, 300);
@@ -593,7 +881,7 @@ async function verify(c) {
     const version = spawnSync(node.bin, ["--version"], { encoding: "utf8" }).stdout?.trim() || "?";
     const nodeLog = `[verify] node: ${node.bin} ${version} (${node.why})${setupLog}`;
     log(`${c.task_id} #${c.result_id}: ${nodeLog.slice(9)}`);
-    const results = skipCommit ? [skipCommit] : [];
+    const results = [];
     for (const check of c.checks) {
       const env = checkEnv(scratch, await freePort(), await freePort(), node.bin);
       log(`${c.task_id} #${c.result_id} @${sha.slice(0, 8)}: ${check.name} — ${check.run}`);
@@ -634,7 +922,7 @@ async function verifyPending(since) {
   const out = [];
   for (const c of plan.candidates) {
     const checks = await verify(c);
-    const r = await broker("POST", "/verifications", { status_channel: STATUS, result_id: c.result_id, dispatch_id: c.dispatch_id, sha: c.sha, checks });
+    const r = await postVerification({ status_channel: STATUS, result_id: c.result_id, dispatch_id: c.dispatch_id, sha: c.sha, checks }, c);
     log(`${c.task_id} #${c.result_id}: verified=${r.verified}`);
     out.push({ task_id: c.task_id, result_id: c.result_id, verified: r.verified, checks: r.checks });
   }

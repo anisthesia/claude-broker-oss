@@ -9,13 +9,18 @@
  *   Fix E: ex-status schema warns when type:result body is missing 'consent_basis'
  *   Fix F: ex-worker-inbox schema accepts 'ui_verified_instructions' under strict mode
  *   Fix G: ex-status schema warns when type:result has body.commits but omits affected_files
+ *   Prune: the auto-prune keeps type:plan as long as type:result (default PRUNE_SIGNAL_TYPES; env replaces it)
  *
  * Run:  node test-regression-fixes.js
  * Requires a running broker at BROKER_URL (set by run-tests.js; no default).
  */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { readFileSync } from "fs";
+import { readFileSync, mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { dirname, join } from "path";
+import { fileURLToPath } from "url";
+import { startScratchBroker } from "./test-lib-broker.js";
 import { scratchBrokerUrl } from "./test-lib/hermetic.js";
 
 const BROKER_URL  = scratchBrokerUrl();
@@ -69,6 +74,36 @@ async function restNoAuth(method, path, body) {
   const opts = { method, headers };
   if (body !== undefined) opts.body = JSON.stringify(body);
   return fetch(`${BROKER_HTTP}${path}`, opts);
+}
+
+// Auto-prune retention on its own scratch broker (sub-second chatter window, 1h signal window, 200ms sweep):
+// returns the message types still on <ns>-status after the chatter horizon has passed.
+// PRUNE_TEST_ROOT points the broker at another checkout (used to run this against a pre-fix lib/config.js).
+async function pruneSurvivors(extraEnv = {}) {
+  const root = process.env.PRUNE_TEST_ROOT || dirname(fileURLToPath(import.meta.url));
+  const dbdir = mkdtempSync(join(tmpdir(), "reg-prune-"));
+  const secret = `reg-prune-${process.pid}-${RUN}`;
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (/^(WATCHDOG|BROKER|PRUNE|REPLY)_/.test(k) || ["PORT", "DB_PATH", "SHARED_SECRET", "ADMIN_SECRET", "WORKERS_CONFIG"].includes(k)) delete env[k];
+  const h = await startScratchBroker({ root, env: (port) => ({ ...env, DOTENV_CONFIG_PATH: "/dev/null", PORT: String(port), DB_PATH: join(dbdir, "broker.db"), SHARED_SECRET: secret,
+    PRUNE_MAX_AGE_MS: "1000", PRUNE_SIGNAL_MAX_AGE_MS: "3600000", PRUNE_INTERVAL_MS: "200", PRUNE_EXEMPT: "", WATCHDOG_BIN: "", WORKERS_CONFIG: "", ...extraEnv }) });
+  try {
+    const ns = `pr${RUN}`, chan = `${ns}-status`;
+    const post = (content) => fetch(`${h.base}/messages`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${secret}` },
+      body: JSON.stringify({ channel: chan, sender: "core", content }) });
+    for (const [type, extra] of [["plan", { approach: "a", steps: ["s"] }], ["result", { summary: "PASS — x" }], ["status", {}], ["note", {}]])
+      await post({ type, task_id: `${ns}-t`, from: "core", to: "orchestrator", subject: `prune ${type}`, ...extra });
+    await new Promise(r => setTimeout(r, 2500));   // > PRUNE_MAX_AGE_MS plus several sweeps
+    const t = new StreamableHTTPClientTransport(new URL(`${h.base}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${secret}` } } });
+    const c = new Client({ name: "reg-prune", version: "1.0.0" });
+    await c.connect(t);
+    const out = await c.callTool({ name: "read_messages", arguments: { channel: chan, limit: 50 } });
+    await c.close();
+    return (out.content[0].text.match(/"type":"(\w+)"/g) || []).map(m => m.slice(8, -1)).sort();
+  } finally {
+    h.proc.kill("SIGTERM");
+    rmSync(dbdir, { recursive: true, force: true });
+  }
 }
 
 async function run() {
@@ -496,6 +531,17 @@ async function run() {
 
     await call(a, "clear_channel_schema", { channel: statusCh });
     await call(a, "purge_channel",        { channel: statusCh });
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  // Prune: type:plan lives as long as type:result (core 38b7ea0), chatter does not
+  // ─────────────────────────────────────────────────────────────────────────────
+  {
+    console.log("\n[Prune] auto-prune retention of type:plan");
+    const dflt = await pruneSurvivors();
+    assert(dflt.join() === "plan,result", "Prune: default config keeps type:plan and type:result past the chatter horizon, prunes type:status and type:note", dflt);
+    const over = await pruneSurvivors({ PRUNE_SIGNAL_TYPES: "task,result" });
+    assert(over.join() === "result", "Prune: PRUNE_SIGNAL_TYPES=task,result prunes the plan (the env value replaces the default)", over);
   }
 
   // ─────────────────────────────────────────────────────────────────────────────

@@ -4,6 +4,8 @@
  *
  * Usage:
  *   node run-tests.js              # isolated: scratch broker on TEST_PORT (default: a free port)
+ *   node run-tests.js <suite.js> [<suite.js> ...]   # only the named suites, in the order given (same scratch broker)
+ *   node run-tests.js --help       # print this usage
  *
  * Individual suites still run against the live broker as before:
  *   node test-v2.js                # live mode, unchanged
@@ -58,6 +60,8 @@ const SUITES = [
   "test-role-profiles.js",
   "test-watchdog-v3.js",
   "test-watchdog-lifecycle.js",
+  "test-watchdog-stall.js",
+  "test-watchdog-ratelimit.js",
   "test-headless-orch-credential.js",
   "test-adoption.js",
   "test-namespace-delete.js",
@@ -78,27 +82,36 @@ const SUITES = [
   "test-repin-models.js",
   "test-judge.js",
   "test-metrics-per-task.js",
+  "test-metrics-tools.js",
   "test-self-wake.js",
   "test-open-questions.js",
   "test-ledger-redispatch.js",
   "test-spend-patrol.js",
   "test-plan-gate.js",
+  "test-workers-tmux-spawn.js",
+  "test-brain-recall.js",
   // node:test files run directly: exit 0 only when every case passes. tests/runner/run-worker.test.mjs is left
   // out (session_scan parity #20/#21 and the watchdog diff-vs-main #25 fail on current code — see cb-notes);
   // test-headless-worker.js is left out (it launches real `claude -p` sessions against a real worker directory, WORKER_DIR).
   "tests/runner/usage-ledger.test.mjs",
   "tests/runner/hardening.test.mjs",
+  "tests/runner/orchestrate-wakes.test.mjs",
 ];
 
 function log(msg) {
   console.log(`[run-tests] ${msg}`);
 }
 
-async function waitForHealth(url, tries = 50, delayMs = 200, aborted = () => false) {
-  for (let i = 0; i < tries; i++) {
+// Wall-clock deadline, not a try count: under heavy host load a broker needs far longer than 10s to answer
+// /health, and a slow start is not a failed start (same approach as test-lib-broker.js startScratchBroker).
+const HEALTH_DEADLINE_MS = 60000;
+
+async function waitForHealth(url, deadlineMs = HEALTH_DEADLINE_MS, delayMs = 200, aborted = () => false) {
+  const deadline = Date.now() + deadlineMs;
+  while (Date.now() < deadline) {
     if (aborted()) return false;
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(2000) });
       if (res.ok) return true;
     } catch {}
     await new Promise(r => setTimeout(r, delayMs));
@@ -121,7 +134,23 @@ function cleanEnv() {
   return e;
 }
 
+const USAGE = "usage: node run-tests.js [--help] [<suite.js> ...]   (no args = every suite; names must be registered suites)";
+
+// Positional args select suites. Validated before any broker starts or temp dir is made.
+function selectSuites(argv) {
+  if (argv.includes("--help") || argv.includes("-h")) { console.log(USAGE); process.exit(0); }
+  if (argv.length === 0) return SUITES;
+  const names = argv.map(a => a.replace(/^\.\//, ""));
+  const unknown = names.filter(n => !SUITES.includes(n));
+  if (unknown.length) {
+    console.error(`[run-tests] unknown suite${unknown.length > 1 ? "s" : ""}: ${unknown.join(", ")}\n${USAGE}\nknown suites:\n${SUITES.map(x => "  " + x).join("\n")}`);
+    process.exit(2);
+  }
+  return names;
+}
+
 async function main() {
+  const RUN_SUITES = selectSuites(process.argv.slice(2));
   const tmpDir = mkdtempSync(join(tmpdir(), "broker-test-"));
   const dbPath = join(tmpDir, "test-broker.db");
 
@@ -198,7 +227,7 @@ async function main() {
     b.stderr.on("data", d => { brokerOut += d; });
     b.on("exit", () => { if (broker === b) brokerExited = true; });
 
-    const up = await waitForHealth(HEALTH_URL, 50, 200, () => brokerExited);
+    const up = await waitForHealth(HEALTH_URL, HEALTH_DEADLINE_MS, 200, () => brokerExited);
     // A foreign process that grabbed the port can answer /health before our broker's EADDRINUSE exit lands.
     if (up) await new Promise(r => setTimeout(r, 300));
     return up && !brokerExited;
@@ -217,13 +246,13 @@ async function main() {
       log(`port ${PORT} was taken before the broker bound it; retrying on a fresh port (${attempt}/${START_ATTEMPTS})`);
     }
     if (!up) {
-      console.error(`[run-tests] FATAL: scratch broker failed to start\n${brokerOut}`);
+      console.error(`[run-tests] FATAL: scratch broker failed to start (${brokerExited ? "exited" : `no /health in ${HEALTH_DEADLINE_MS}ms`})\n${brokerOut}`);
       teardown();
       process.exit(1);
     }
     log(`scratch broker healthy at ${HEALTH_URL}`);
 
-    for (const suite of SUITES) {
+    for (const suite of RUN_SUITES) {
       if (!existsSync(join(ROOT, suite))) {
         results.push({ suite, status: "MISSING" });
         exitCode = 1;

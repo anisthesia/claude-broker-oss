@@ -7,6 +7,39 @@ All notable changes to this project are documented here. This project adheres to
 
 _Nothing yet._
 
+## [2.4.0] — 2026-12-02
+
+### Added
+- **Usage-limit reset wait** (`WATCHDOG_RATE_LIMIT_RESET`, default on): when a rate-limit error names when the
+  account's usage limit lifts ("resets 1:20am (UTC)", "resets Dec 5, 3pm"), the watchdog waits until then
+  (plus `WATCHDOG_RATE_LIMIT_RESET_PAD_S` and `…_JITTER_S`) instead of relaunching every few minutes, with
+  `idle-polling` heartbeats carrying `context.backoff` while it waits.
+- **Wake settle** (`WATCHDOG_WAKE_SETTLE_S`, workers-config entry `wake_settle_s`): inbox work that lands while
+  the watchdog is idle waits for more before launching, so a burst of results wakes an orchestrator once.
+- **Stalled-session detection** (`WATCHDOG_STALL_S`): a hung session stops reporting a fresh `working` heartbeat.
+- `get_task_ledger` flags a dispatched task with no worker status after N minutes, carries `last_dispatch_id`,
+  and keeps finished rows stable (a re-dispatch reopens a task only after FAIL/SKIP/failed verification).
+- `cb-orchestrator` accepts `type: broker-feedback` from any namespace; the orchestrator watcher wakes on it.
+- `/metrics`: stall-resistant tool timings (p50/p95/p99), long-poll stats and per-caller call counts.
+- Optional recall block from an external shared-memory hub in `dispatch_task` (`BRAIN_RECALL`, off by default).
+- Nightly DB backup script and launchd plist example (`runner/backup-db.sh`).
+- `node run-tests.js <suite.js> …` runs only the named suites on one scratch broker.
+
+### Fixed
+- Weekly and per-model usage-limit messages ("hit your weekly limit") are classified as rate limits.
+- The watchdog resumes launching after a rate-limit streak and never skips an in-flight task; rate-limit
+  notices are not open questions. Transient-error classification counts only terminal errors and never 401s.
+- Intermittent `ECONNRESET` on MCP calls (HTTP keep-alive timeout race).
+- `open_questions` / ledger no longer block the event loop for minutes; `GET /workers` uses one tmux spawn per
+  request and reports live watchdogs correctly without a UTF-8 locale. A broker restart keeps running watchdogs.
+- Orchestration service: never stays down after a clean exit or released preempt, takes over when a watcher goes
+  silent, does not replay history on a new wake class, and does not count a 409 "already running" as a start.
+- Verifier: missing `node_modules`, `pnpm: command not found`, unprovisioned workspaces and an unreachable test
+  database are graded `ENV` (with distinct `env_reason`s), not FAIL; prose pass conditions stay strict; a check
+  that expects failure is not stamped "harness failed".
+- Auto-prune keeps `type: plan` as long as results; worker sessions export `VITEST_MAX_FORKS/THREADS` without a minimum.
+- `dispatch_task` applies the `from` default consistently and builds a valid reviewer envelope.
+
 ## [2.3.0] — 2026-11-13
 
 ### Security

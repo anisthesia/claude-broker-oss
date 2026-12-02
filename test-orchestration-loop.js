@@ -31,7 +31,7 @@ import { fileURLToPath } from "url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
-import { connectBroker, isTransient, withRetry, initState, tick, setLogger, planActions, parseArgs, snapshot, releaseRecord, LOOP_SENDER } from "./runner/orchestrate.mjs";
+import { connectBroker, isTransient, withRetry, initState, tick, setLogger, planActions, parseArgs, snapshot, releaseRecord, answerQuestion, LOOP_SENDER, applyActions, loadState, saveState, WAKE_CLASSES } from "./runner/orchestrate.mjs";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const TAG = Date.now().toString(36);
@@ -363,6 +363,43 @@ async function main() {
     "releaseRecord: schema fields, short subject omitted (cb-held minLength 3)", recd);
   expect(parseArgs(["--ns", "cb", "--review-head", "review/cb-x"]).reviewHead === "review/cb-x" && parseArgs(["--ns", "cb"]).reviewHead === null, "--review-head parsed, unset by default");
 
+  // ── 8b. answered human questions are not notified (dx #211916: 4 closed questions paged) ──
+  console.log("\n8b. human questions: renamed asker, answers_to, --answer route");
+  {
+    const H = `${NS}h`, hst = `${H}-status`, horch = `${H}-orchestrator`;
+    const hq = (t) => post(hst, "orchestrator", { type: "question", task_id: `${H}-${t}`, from: `${H}-orch`, to: "human", subject: `q ${t}`, body: { question: "?" } });
+    const qa = await hq("a"), qb = await hq("b"), qc = await hq("c"), qd = await hq("d");
+    await post(horch, "human", { type: "note", task_id: `${H}-a`, from: "human", to: `${H}-orch`, subject: "answer a" });
+    await post(horch, "human", { type: "answer", task_id: `${H}-merge-gate`, from: "human", subject: "answer b+c", body: { answers_to: [qb, qc] } });
+    const hcfg = { ...pcfg, ns: H };
+    const hsnap = await snapshot(broker, H, { held: {} });
+    const notified = planActions(hsnap, { surfaced: [], released: [] }, hcfg).actions.filter(a => a.kind === "notify").map(a => a.question_id);
+    expect(notified.join() === String(qd), "only the unanswered human question is notified (renamed-asker note and answers_to [b, c] close theirs)", { notified, qa, qb, qc, qd, open: hsnap.questions });
+    expect(hsnap.questions.find(q => q.id === qd)?.expected_reply_channel === horch, "renamed asker's reply channel is <ns>-orchestrator, not <ns>-<ns>-orch", hsnap.questions);
+    // --answer posts to that channel and closes it: the next snapshot notifies nothing
+    const origLog = console.log; let printed = ""; console.log = (x) => { printed += x; };
+    try { await answerQuestion(broker, { ns: H, answer: qd, text: "do D", answerFrom: "human" }); } finally { console.log = origLog; }
+    expect(JSON.parse(printed).channel === horch, "--answer routes the reply to <ns>-orchestrator", printed);
+    const hsnap2 = await snapshot(broker, H, { held: {} });
+    expect(!planActions(hsnap2, { surfaced: [], released: [] }, hcfg).actions.some(a => a.kind === "notify") && hsnap2.questions.length === 0,
+      "after --answer no human question is open or notified", hsnap2.questions);
+  }
+  // A non-human question asked under a renamed orchestrator sender resolves its reply channel to
+  // <ns>-orchestrator too: a wake note there carrying its task_id would close it, so wakes on that
+  // task_id carry the loop's own task_id (review advisory 2 on ba69150).
+  {
+    const nq = { id: 501, task_id: "cb-z", from: "cb-orch", to: "core", subject: "which?", expected_reply_channel: "cb-orchestrator" };
+    const other = { id: 502, task_id: "cb-w", from: "core", to: "orchestrator", subject: "w?", expected_reply_channel: "cb-core" };
+    const failRow = (t, id) => ({ task_id: t, dispatch_id: id - 1, state: "done", result_id: id, worker: "core", summary: "FAIL — x" });
+    const ns8 = { now: Date.now(), ledger: { tasks: [failRow("cb-z", 601), failRow("cb-w", 603)] }, questions: [nq, other], workers: defs, held: [] };
+    const wakes = planActions(ns8, { surfaced: [], released: [] }, pcfg).actions.filter(a => a.kind === "wake").map(a => a.wake);
+    const onZ = wakes.filter(w => w.task_id === "cb-z"), onW = wakes.filter(w => w.task_id === "cb-w");
+    expect(onZ.length === 2 && onZ.every(w => w.note_task_id === "cb-orchestration-loop"),
+      "non-human question replied on <ns>-orchestrator: its question and result wakes carry note_task_id <ns>-orchestration-loop", onZ);
+    expect(onW.length === 2 && onW.every(w => !("note_task_id" in w)), "a question whose reply channel is a worker inbox: wakes keep their own task_id", onW);
+    expect(!planActions(ns8, { surfaced: [], released: [] }, pcfg).actions.some(a => a.kind === "notify"), "non-human questions are never notified");
+  }
+
   // ── 9. deliberate stop (core 2b0dd68): <WORKERS_LOG_DIR>/<name>.stopped ──
   console.log("\n9. stop_worker leaves a marker the loop respects");
   const H = { authorization: `Bearer ${SECRET}` };
@@ -538,6 +575,109 @@ async function main() {
   expect(plain.every(k => k === ""), "merge approval: PASS / APPROVE / ADVISE on a non-review task never wake", plain);
   expect(wakeKinds("cb-2026-11-12-review-sprint-close-extra", "PASS — x").length === 0 && wakeKinds("cb-2026-11-12-review", "PASS — x").length === 0, "merge approval: only the ...-review-sprint-close[-n] ids are review tasks");
 
+  // 10e2. A wake class new to a state file never replays history (dx #230342: ~117 stale merge-approval wakes).
+  // dx never dispatches '-review-sprint-close': result_baseline stays old and sprint_marker 0, so the ledger window
+  // is the whole history. Pure planActions; between "ticks" the test persists what tick() would.
+  {
+    const brRow = (id, sha, summary = "APPROVE — 0 blocking") => ({ task_id: `dx-2026-11-1${id % 9}-review-api-${sha}`, dispatch_id: id - 1, state: "done", result_id: id, worker: "reviewer", summary });
+    const historic = Array.from({ length: 50 }, (_, i) => brRow(200 + i * 2, (0xa000000 + i).toString(16)));
+    const sdir = mkdtempSync(join(tmpdir(), "orch-wake-class-"));
+    const sfile = join(sdir, "orchestrate-dx.json");
+    writeFileSync(sfile, JSON.stringify({ ns: "dx", sprint_marker: 0, last_review: null, result_baseline: 100, held_seen: 0, feedback_seen: 0, held: {}, surfaced: [], starts: {}, released: [], reviews: [] }));
+    const st = loadState(sfile);
+    expect(WAKE_CLASSES.every(c => st.wake_baselines?.[c] === "pending" && st.wake_classes.includes(c)), "10e2: loadState marks the merge classes an old state file lacks as pending", st);
+    const merges = (p) => p.actions.filter(a => a.kind === "wake" && a.wake.wake === "merge-approval").map(a => a.wake.id);
+    const persist = (p) => { st.wake_baselines = p.wake_baselines; for (const a of p.actions) if (a.kind === "wake") st.surfaced.push(a.key); };
+    const p1 = planActions(snap([], historic), st, pcfg);
+    expect(merges(p1).length === 0, "10e2: 50 historic branch-review APPROVEs above the old result_baseline → 0 merge wakes", merges(p1));
+    expect(p1.wake_baselines.merge_branch === 298 && p1.wake_baselines.merge_sprint === 298, "10e2: the pending classes baseline to the newest result in the snapshot", p1.wake_baselines);
+    persist(p1);
+    const fresh = brRow(400, "b0d6411f");
+    const p2 = planActions(snap([], [...historic, fresh]), st, pcfg);
+    expect(merges(p2).join() === "400", "10e2: one new branch-review APPROVE after that → exactly 1 merge wake", merges(p2));
+    expect(p2.wake_baselines.merge_branch === 399, "10e2: the baseline stops below a merge wake that is not surfaced yet (a failed notify is re-planned)", p2.wake_baselines);
+    const p2b = planActions(snap([], [...historic, fresh]), st, pcfg);
+    expect(merges(p2b).join() === "400", "10e2: unsurfaced (notify failed) → the same wake is planned again next tick", merges(p2b));
+    persist(p2);
+    const p3 = planActions(snap([], [...historic, fresh]), st, pcfg);
+    expect(merges(p3).length === 0 && p3.wake_baselines.merge_branch === 400, "10e2: second tick → 0 wakes, baseline advances past the surfaced wake", { m: merges(p3), b: p3.wake_baselines });
+    persist(p3);
+    st.surfaced = [];   // the 2000-key trim drops merge keys: the class baseline alone still keeps them from re-waking
+    expect(merges(planActions(snap([], [...historic, fresh]), st, pcfg)).length === 0, "10e2: merge wakes are immune to the surfaced trim");
+    const sprint = { task_id: "dx-2026-11-19-review-sprint-close", dispatch_id: 409, state: "done", result_id: 410, worker: "reviewer", summary: "APPROVE — ok" };
+    const p4 = planActions(snap([], [...historic, fresh, sprint]), st, pcfg);
+    expect(merges(p4).join() === "410", "10e2: a new sprint-close review APPROVE still wakes once", merges(p4));
+    const failNew = { ...brRow(420, "c0ffee12"), state: "failed", summary: "BLOCK — no" };
+    const failOld = { ...brRow(150, "deadbee1"), state: "failed", summary: "FAIL — red" };
+    const p5 = planActions(snap([], [...historic, failOld, failNew]), st, pcfg);
+    const res5 = p5.actions.filter(a => a.kind === "wake" && a.wake.wake === "result").map(a => a.wake.id).sort();
+    expect(res5.join() === "420", "10e2: result wakes follow the 'result' baseline: old #150 behind it no longer wakes, new #420 does", res5);
+    saveState(sfile, st);
+    const again = loadState(sfile);
+    expect(WAKE_CLASSES.every(c => typeof again.wake_baselines[c] === "number"), "10e2: a migrated file is not re-marked pending on the next load", again.wake_baselines);
+    rmSync(sdir, { recursive: true, force: true });
+    const fakeB = { ledger: async () => ({ tasks: [] }), maxId: async () => 298 };
+    const fst = await initState(fakeB, "dx", undefined);
+    expect(WAKE_CLASSES.every(c => fst.wake_baselines[c] === 298), "10e2: initState registers every class at result_baseline", fst.wake_baselines);
+    const p6 = planActions(snap([], [...historic, fresh]), fst, pcfg);
+    expect(merges(p6).join() === "400", "10e2: a fresh state still wakes on a new branch-review APPROVE", merges(p6));
+    const raw = planActions(snap([], [brRow(60, "1234abcd")]), { surfaced: [], released: [], result_baseline: 0 }, pcfg);
+    expect(merges(raw).join() === "60", "10e2: a raw state without wake_baselines falls back to result_baseline", merges(raw));
+    const nonRev = planActions(snap([], [{ ...brRow(500, "aaaabbbb"), worker: "api" }]), fst, pcfg);
+    expect(merges(nonRev).length === 0, "10e2: a branch-review id posted by a non-reviewer is not a merge decision", merges(nonRev));
+  }
+
+  // 10e3. Stable result wakes (core c6595b2): a row behind wake_baselines.result never wakes again, a harness FAIL
+  // within ORCHESTRATE_LATE_VERIFY_MS excepted; the idle wake is trim-proof via state.idle_seen. Pure planActions.
+  {
+    const mkState = (over = {}) => ({ surfaced: [], released: [], result_baseline: 100, wake_baselines: { merge_sprint: 999, merge_branch: 999, result: 300 }, ...over });
+    const rrow = (id, over = {}) => ({ task_id: `cb-2026-11-20-t${id}`, dispatch_id: id - 1, state: "failed", result_id: id, worker: "core", summary: "PASS — was done", ...over });
+    const resWakes = (p) => p.actions.filter(a => a.kind === "wake" && a.wake.wake === "result").map(a => a.wake.id);
+    const ago = (h) => new Date(Date.now() - h * 3600_000).toISOString();
+    const at = (rows, st) => planActions(snap([], rows), st, pcfg);
+
+    expect(resWakes(at([rrow(295)], mkState())).length === 0, "10e3: a row below wake_baselines.result that flipped done→failed (PASS summary) → 0 wakes");
+    expect(resWakes(at([rrow(295, { summary: "FAIL — red" })], mkState())).length === 0, "10e3: even a FAIL summary behind the result baseline does not wake");
+    expect(resWakes(at([rrow(295, { verification_failed: ["test"], completed_at: ago(1) })], mkState())).join() === "295", "10e3: verification_failed, completed 1h ago → 1 wake (late verifier FAIL)");
+    expect(resWakes(at([rrow(295, { verification_failed: ["test"], completed_at: ago(7) })], mkState())).length === 0, "10e3: verification_failed, completed 7h ago → 0 wakes");
+    expect(resWakes(at([rrow(295, { verification_failed: ["test"] })], mkState())).length === 0, "10e3: verification_failed with no completed_at → 0 wakes");
+
+    // An emptied surfaced set (the 2000-key trim) does not re-wake past the baseline.
+    const st1 = mkState({ surfaced: [] });
+    const pTrim = at([rrow(250), rrow(280, { summary: "FAIL — x" })], st1);
+    expect(resWakes(pTrim).length === 0 && pTrim.wake_baselines.result === 300, "10e3: emptied surfaced set, failed rows below the baseline → no re-wake, baseline kept", { w: resWakes(pTrim), b: pTrim.wake_baselines });
+
+    // An unsurfaced failed row above the baseline holds the baseline and is planned again next tick.
+    const above = rrow(400, { summary: "FAIL — new" });
+    const st2 = mkState();
+    const pA = at([above], st2);
+    expect(resWakes(pA).join() === "400" && pA.wake_baselines.result === 399, "10e3: failed row above the baseline → 1 wake, baseline held at id-1", { w: resWakes(pA), b: pA.wake_baselines });
+    st2.wake_baselines = pA.wake_baselines;   // tick persisted the baseline, but the notify failed (not surfaced)
+    const pA2 = at([above], st2);
+    expect(resWakes(pA2).join() === "400" && pA2.wake_baselines.result === 399, "10e3: not surfaced → re-planned next tick, baseline still held", { w: resWakes(pA2), b: pA2.wake_baselines });
+    st2.surfaced.push("result:400"); st2.wake_baselines = pA2.wake_baselines;
+    const pA3 = at([above], st2);
+    expect(resWakes(pA3).length === 0 && pA3.wake_baselines.result === 400, "10e3: surfaced → no wake, baseline advances to 400", { w: resWakes(pA3), b: pA3.wake_baselines });
+    st2.surfaced = []; st2.wake_baselines = pA3.wake_baselines;
+    expect(resWakes(at([above], st2)).length === 0, "10e3: surfaced cleared after that → still no re-wake");
+
+    // Idle wake: records idle_seen and does not repeat for the same result once surfaced is cleared.
+    const icfg = { ...pcfg, wakeIdle: true };
+    const idleRows = [rrow(500, { state: "done", worker: "w", dispatch_id: 10, summary: "PASS — ok" }),
+                      { task_id: "cb-2026-11-20-open", dispatch_id: 11, state: "in-progress", result_id: null, worker: "other", summary: null }];
+    const idleWakes = (p) => p.actions.filter(a => a.kind === "wake" && a.wake.wake === "worker-idle").map(a => a.wake.id);
+    const st3 = mkState({ wake_baselines: { merge_sprint: 999, merge_branch: 999, result: 100 } });
+    const pI = planActions(snap([], idleRows), st3, icfg);
+    expect(idleWakes(pI).join() === "500", "10e3: worker w idle on result #500 → 1 idle wake", pI.actions);
+    const sent = [];
+    await applyActions({ send: async (c, s, m) => { sent.push(m); return { id: 1 }; } }, pI.actions.filter(a => a.kind === "wake"), st3, { ns: "cb", sender: "orchestrator" });
+    expect(st3.idle_seen?.w === 500, "10e3: surfacing the idle wake records state.idle_seen.w = 500", st3.idle_seen);
+    st3.surfaced = [];
+    expect(idleWakes(planActions(snap([], idleRows), st3, icfg)).length === 0, "10e3: surfaced cleared → no second idle wake for the same result");
+    const next = [{ ...idleRows[0], result_id: 520 }, idleRows[1]];
+    expect(idleWakes(planActions(snap([], next), st3, icfg)).join() === "520", "10e3: a newer result for w idles again", idleWakes(planActions(snap([], next), st3, icfg)));
+  }
+
   // 10f. Against a live broker: PASS and ADVISE on reviews wake; PASSED / SKIP / a plain task do not
   const regNs = async (ns) => {
     const rr = await call("register_namespace", { manifest: JSON.stringify({ ns, version: "3.0", strict: false,
@@ -613,6 +753,187 @@ async function main() {
     const st3 = JSON.parse(readFileSync(cliState, "utf8"));
     expect(st3.released.includes(heldCli.task_id) && st3.surfaced.includes(`question:${q3id}`), "CLI: state file carries the release and the surfaced wake", st3);
   } finally { if (child.exitCode === null) child.kill("SIGKILL"); }
+
+  // ── 11. broker-feedback wakes (core 4ed1ccc): bug reports on <ns>-orchestrator wake once; issue/suggestion never ──
+  console.log("\n11. broker-feedback bug wakes (fake broker)");
+  {
+    const FB = `${NS}f`;
+    const fbMsg = (id, kind, extra = {}) => ({ id, sender: extra.sender ?? "dx-api", content: { type: "broker-feedback", task_id: `${FB}-fb${id}`, from: extra.from ?? "dx-api", to: "orchestrator",
+      subject: extra.subject ?? `${kind} report ${id}`, body: { kind, ns: extra.ns ?? "dx", ...(extra.severity ? { severity: extra.severity } : {}) } } });
+    const mkFake = (rows, withFeedback = true) => {
+      const sent = [], readCalls = [];
+      const b = {
+        ledger: async () => ({ tasks: [], plans_awaiting_decision: [] }), openQuestions: async () => ({ open: [] }), workers: async () => [], readHeld: async () => [], maxId: async () => 0,
+        send: async (channel, sender, content) => { sent.push({ channel, sender, content }); return { id: 9000 + sent.length }; },
+        startWorker: async () => "ok",
+      };
+      // like the real read: since_id 0 = the newest page, otherwise everything after it
+      if (withFeedback) b.readFeedback = async (ns, since) => { readCalls.push(since); return rows.filter(m => !(since > 0) || m.id > since); };
+      return { b, sent, readCalls };
+    };
+    const fcfg = { ns: FB, maxStartsPerHour: 99, startCooldownMs: 0, models: {}, reviewer: "reviewer", sender: "orchestrator" };
+    const fbWakes = (o) => o.wakes.filter(w => w.wake === "broker-feedback");
+    const fbNotes = (sent) => sent.filter(s => s.channel === `${FB}-orchestrator` && /broker-feedback/.test(s.content?.subject ?? ""));
+
+    // 11a. cold start: reports already there never wake; new bugs wake once each; issue/suggestion/other types never
+    const rows = [fbMsg(10, "bug", { severity: "high" }), fbMsg(11, "bug", { severity: "low" })];
+    const f = mkFake(rows);
+    const st = await initState(f.b, FB, undefined);
+    expect(st.feedback_seen === null, "11a: fresh state starts with feedback_seen null", st);
+    let o = await tick(f.b, st, fcfg);
+    expect(fbWakes(o).length === 0 && st.feedback_seen === 11 && fbNotes(f.sent).length === 0, "11a: first tick baselines to the newest report (11) and wakes nobody", { wakes: o.wakes, seen: st.feedback_seen });
+    expect(f.readCalls[0] === 0, "11a: cold read starts at since_id 0", f.readCalls);
+    o = await tick(f.b, st, fcfg);
+    expect(fbWakes(o).length === 0 && f.readCalls[1] === 11, "11a: an idle tick reads after the baseline and wakes nobody", { wakes: o.wakes, calls: f.readCalls });
+
+    rows.push(fbMsg(12, "bug", { severity: "critical", from: "dx-db", ns: "dx", subject: "send_message drops \u0007 attachments" }), fbMsg(13, "issue"), fbMsg(14, "suggestion"),
+      fbMsg(15, "bug", { from: "ca-web", ns: "ca", severity: "low" }), { id: 16, sender: "x", content: { type: "note", task_id: "n-16", from: "x", to: "orchestrator", subject: "not feedback", body: { kind: "bug" } } });
+    o = await tick(f.b, st, fcfg);
+    const w = fbWakes(o);
+    expect(w.length === 2 && w[0].id === 12 && w[1].id === 15, "11b: two new bugs wake, in id order (issue 13, suggestion 14 and a non-feedback note 16 do not)", o.wakes);
+    expect(w[0]?.from === "dx-db" && w[0].ns === "dx" && w[0].severity === "critical" && w[0].task_id === null, "11b: wake 12 carries id, from, ns, severity, task_id null", w[0]);
+    expect(w[1]?.from === "ca-web" && w[1].ns === "ca" && w[1].severity === "low", "11b: wake 15 carries its own from/ns/severity", w[1]);
+    expect(w[0]?.channel === `${FB}-orchestrator` && /^bug from dx-db \(critical\): /.test(w[0].line) && !/[\u0000-\u001f]/.test(w[0].line), "11b: line names sender and severity, control characters stripped", w[0]?.line);
+    expect(fbNotes(f.sent).length === 2 && st.feedback_seen === 16, "11b: one wake note each on <ns>-orchestrator; high-water mark moved to 16", { notes: fbNotes(f.sent).length, seen: st.feedback_seen });
+    o = await tick(f.b, st, fcfg); o = await tick(f.b, st, fcfg);
+    expect(fbWakes(o).length === 0 && fbNotes(f.sent).length === 2, "11b: later ticks never re-wake the same reports (exactly once)", { wakes: o.wakes });
+    expect(!o.wakes.some(x => x.wake === "broker-feedback" && [13, 14, 16].includes(x.id)), "11b: issue, suggestion and non-feedback rows never woke");
+
+    // 11c. a bug without a severity wakes with severity null; a report arriving later wakes once
+    rows.push(fbMsg(17, "bug", { ns: "dx" }));
+    o = await tick(f.b, st, fcfg);
+    expect(fbWakes(o).length === 1 && fbWakes(o)[0].id === 17 && fbWakes(o)[0].severity === null, "11c: a later bug without severity wakes once with severity null", o.wakes);
+
+    // 11d. a state file from the older loop (no feedback_seen key at all) baselines without waking
+    const old = mkFake([fbMsg(20, "bug", { severity: "high" }), fbMsg(21, "bug")]);
+    const legacy = await initState(old.b, FB, undefined);
+    delete legacy.feedback_seen;
+    const legacyJson = JSON.parse(JSON.stringify(legacy));   // as loaded from disk: key absent
+    expect(!("feedback_seen" in legacyJson), "11d: legacy state has no feedback_seen key");
+    o = await tick(old.b, legacyJson, fcfg);
+    expect(fbWakes(o).length === 0 && legacyJson.feedback_seen === 21 && fbNotes(old.sent).length === 0, "11d: legacy state baselines to 21 on its first tick, nobody wakes", { wakes: o.wakes, seen: legacyJson.feedback_seen });
+    old.b.readFeedback = async (ns, since) => [fbMsg(20, "bug"), fbMsg(21, "bug"), fbMsg(22, "bug", { severity: "medium" })].filter(m => m.id > since);
+    o = await tick(old.b, legacyJson, fcfg);
+    expect(fbWakes(o).length === 1 && fbWakes(o)[0].id === 22 && fbWakes(o)[0].severity === "medium", "11d: after the baseline a new bug (22) wakes once", o.wakes);
+
+    // 11e. cold start with no reports at all: baseline 0, the first bug ever reported wakes
+    const empty = [];
+    const fe = mkFake(empty);
+    const ste = await initState(fe.b, FB, undefined);
+    o = await tick(fe.b, ste, fcfg);
+    expect(fbWakes(o).length === 0 && ste.feedback_seen === 0, "11e: empty channel at cold start: baseline 0, no wake", { wakes: o.wakes, seen: ste.feedback_seen });
+    empty.push(fbMsg(5, "bug", { severity: "high" }));
+    o = await tick(fe.b, ste, fcfg);
+    expect(fbWakes(o).length === 1 && fbWakes(o)[0].id === 5, "11e: the first bug after an empty baseline wakes", o.wakes);
+
+    // 11f. --since-id baselines feedback too; a broker without readFeedback (older connectBroker fakes) is tolerated
+    const fs2 = mkFake([fbMsg(30, "bug"), fbMsg(31, "bug")]);
+    const sts = await initState(fs2.b, FB, 30);
+    expect(sts.feedback_seen === 30, "11f: --since-id sets feedback_seen too", sts);
+    o = await tick(fs2.b, sts, fcfg);
+    expect(fbWakes(o).length === 1 && fbWakes(o)[0].id === 31, "11f: with --since-id 30 only the later bug (31) wakes", o.wakes);
+    const nofb = mkFake([fbMsg(40, "bug")], false);
+    const stn = await initState(nofb.b, FB, undefined);
+    o = await tick(nofb.b, stn, fcfg);
+    expect(fbWakes(o).length === 0 && stn.feedback_seen === 0, "11f: a broker without readFeedback: no wake, no crash (empty list baselines to 0)", { wakes: o.wakes, seen: stn.feedback_seen });
+  }
+
+  // ── 12. 409 'already running' is not a start (core 62aa31d) ──
+  console.log("\n12. 409 'already running' is not a start (stub broker, no tmux)");
+  {
+    const mkApplyFake = (statusSeq) => {
+      let callCount = 0;
+      const sent = [];
+      const b = {
+        ledger: async () => ({ tasks: [], plans_awaiting_decision: [] }), openQuestions: async () => ({ open: [] }), workers: async () => [], readHeld: async () => [], maxId: async () => 0,
+        send: async (channel, sender, content) => { sent.push({ channel, sender, content }); return { id: 9100 + sent.length }; },
+        startWorker: async (worker, model) => {
+          const status = statusSeq[callCount % statusSeq.length];
+          callCount++;
+          if (status === 409) {
+            return { status: 409, data: { error: `Worker "${worker}" already running (pid 1234)` } };
+          } else {
+            return { status: status, data: status >= 200 && status < 300 ? {} : { error: `HTTP ${status}` } };
+          }
+        },
+      };
+      return { b, sent, callCount: () => callCount };
+    };
+
+    const acfg = { ns: NS, maxStartsPerHour: 2, startCooldownMs: 0, models: {}, reviewer: "reviewer", sender: "orchestrator" };
+    const HOUR = 3600000;
+
+    // 12a. 409 three times: no start counted, no start-backoff decision
+    const f409 = mkApplyFake([409, 409, 409]);
+    const st409 = await initState(f409.b, NS, null);
+    const actions409 = [
+      { kind: "start", worker: "test_w", model: undefined, task_id: `${NS}-t0`, inbox: `${NS}-test_w` },
+      { kind: "start", worker: "test_w", model: undefined, task_id: `${NS}-t1`, inbox: `${NS}-test_w` },
+      { kind: "start", worker: "test_w", model: undefined, task_id: `${NS}-t2`, inbox: `${NS}-test_w` },
+    ];
+    let w409 = await applyActions(f409.b, actions409, st409, acfg);
+    expect(!st409.starts?.test_w && f409.callCount() === 3, "12a: three 409 calls, state.starts.test_w undefined (not incremented)", { starts: st409.starts, calls: f409.callCount() });
+    const backoffWake409 = w409.filter(w => w.wake === "start-backoff");
+    expect(backoffWake409.length === 0, "12a: no start-backoff wake after three 409 responses", w409.map(w => w.wake));
+
+    // 12b. 2xx three times: start counted each time, exceeds maxStartsPerHour
+    const f2xx = mkApplyFake([200, 201, 202]);
+    const st2xx = await initState(f2xx.b, NS, null);
+    const actions2xx = [
+      { kind: "start", worker: "test_v", model: undefined, task_id: `${NS}-u0`, inbox: `${NS}-test_v` },
+      { kind: "start", worker: "test_v", model: undefined, task_id: `${NS}-u1`, inbox: `${NS}-test_v` },
+      { kind: "start", worker: "test_v", model: undefined, task_id: `${NS}-u2`, inbox: `${NS}-test_v` },
+    ];
+    let w2xx = await applyActions(f2xx.b, actions2xx, st2xx, acfg);
+    expect(st2xx.starts?.test_v?.length === 3 && f2xx.callCount() === 3, "12b: three 2xx calls, state.starts.test_v has length 3", { starts: st2xx.starts?.test_v?.length, calls: f2xx.callCount() });
+    expect(st2xx.starts.test_v.every(ts => typeof ts === "number" && Date.now() - ts < 1000), "12b: starts are recent timestamps");
+    expect(st2xx.starts.test_v.length >= acfg.maxStartsPerHour, "12b: after three 2xx starts, count exceeds maxStartsPerHour (2), would trigger backoff on next tick");
+
+    // 12c. HTTP 500 three times (core 8484bb5): every failed start counts, then exactly one start-backoff wake
+    {
+      let calls = 0;
+      const sent = [];
+      const b500 = {
+        ledger: async () => ({ tasks: [{ task_id: `${NS}-f0`, state: "pending", dispatch_id: 1, worker: "test_x", subject: "s" }], plans_awaiting_decision: [] }),
+        openQuestions: async () => ({ open: [] }),
+        workers: async () => [{ name: "test_x", ns: NS, running: false, args: ["--inbox-channel", `${NS}-test_x`] }],
+        readHeld: async () => [], maxId: async () => 0,
+        send: async (channel, sender, content) => { sent.push({ channel, sender, content }); return { id: 9200 + sent.length }; },
+        startWorker: async () => { calls++; return { status: 500, data: { error: "HTTP 500" } }; },
+      };
+      const c500 = { ns: NS, maxStartsPerHour: 3, startCooldownMs: 0, models: {}, reviewer: "reviewer", sender: "orchestrator" };
+      const st500 = await initState(b500, NS, null);
+      const backoffs = [];
+      for (let i = 0; i < 3; i++) { const o3 = await tick(b500, st500, c500); backoffs.push(...o3.wakes.filter(w => w.wake === "start-backoff")); }
+      expect(calls === 3 && st500.starts?.test_x?.length === 3, "12c: 500 three times → three start calls, state.starts.test_x has length 3", { calls, starts: st500.starts });
+      expect(backoffs.length === 0, "12c: no start-backoff wake while the count is still under the limit", backoffs);
+      const o4 = await tick(b500, st500, c500);
+      const bo4 = o4.wakes.filter(w => w.wake === "start-backoff");
+      expect(calls === 3 && bo4.length === 1 && /test_x started 3x/.test(bo4[0].line), "12c: 4th tick → no start call, exactly one start-backoff wake", { calls, wakes: o4.wakes });
+      const o5 = await tick(b500, st500, c500);
+      expect(calls === 3 && !o5.wakes.some(w => w.wake === "start-backoff"), "12c: the backoff wake is not repeated on the next tick", o5.wakes);
+    }
+
+    // 12d. broker-feedback from/severity hold newlines, ESC and 40+ chars: line and wake fields sanitized, clipped to 32
+    {
+      const long = (c) => `${c}\n\u001b[31m${"x".repeat(45)}`;
+      const row = { id: 50, sender: "dx-api", content: { type: "broker-feedback", task_id: `${NS}-fb50`, from: long("A"), to: "orchestrator", subject: "bug\n\u001bsubject", body: { kind: "bug", ns: "dx", severity: long("S") } } };
+      const bf = {
+        ledger: async () => ({ tasks: [], plans_awaiting_decision: [] }), openQuestions: async () => ({ open: [] }), workers: async () => [], readHeld: async () => [], maxId: async () => 0,
+        send: async () => ({ id: 9300 }), startWorker: async () => "ok",
+        readFeedback: async (_ns, since) => [row].filter(m => !(since > 0) || m.id > since),
+      };
+      const stf = await initState(bf, NS, undefined);
+      stf.feedback_seen = 49;
+      const of = await tick(bf, stf, acfg);
+      const fw = of.wakes.filter(w => w.wake === "broker-feedback");
+      expect(fw.length === 1 && fw[0].id === 50, "12d: the hostile bug report wakes once", of.wakes);
+      const wk = fw[0] || {};
+      expect(!/[\u0000-\u001f\u007f]/.test(wk.line || "x\n"), "12d: wake line has no control characters", wk.line);
+      expect(typeof wk.from === "string" && wk.from.length <= 32 && typeof wk.severity === "string" && wk.severity.length <= 32, "12d: wake from/severity fields are at most 32 chars", { from: wk.from?.length, severity: wk.severity?.length });
+      expect(!/[\u0000-\u001f\u007f]/.test(wk.from + wk.severity) && wk.line.includes(`bug from ${wk.from} (${wk.severity}): `), "12d: wake fields carry no control chars and the line uses the clipped values", wk);
+    }
+  }
 
   await broker.close();
 }

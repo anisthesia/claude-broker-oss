@@ -151,6 +151,15 @@ async function post(client, channel, sender, obj) {
 }
 const dispatch = (client, ns, taskId) => post(client, `${ns}-backend`, "orchestrator", { type: "task", task_id: taskId, from: "orchestrator", to: "backend", subject: "fake task" });
 
+// Heartbeats on <ns>-telemetry matching pred, polled up to ms (a fixed sleep flakes under load avg 25+).
+async function heartbeatsWithin(client, ns, pred, ms = 20_000) {
+  let hbs = [];
+  for (const end = Date.now() + ms; Date.now() < end && !hbs.length; ) {
+    await sleep(500);
+    hbs = (await telemetry(client, ns)).filter(m => m.type === "heartbeat" && pred(m));
+  }
+  return hbs;
+}
 async function telemetry(client, ns) {
   const r = await client.callTool({ name: "read_messages", arguments: { channel: `${ns}-telemetry`, since_id: 0, limit: 200 } });
   return (r.content?.[0]?.text || "").split("\n").filter(l => l.startsWith("[#")).map(l => { try { return JSON.parse(l.slice(l.indexOf("{"))); } catch { return null; } }).filter(Boolean);
@@ -186,8 +195,7 @@ async function testContextAndRecommend(client) {
   await dispatch(client, ns2, `${ns2}-t1`);
   const w2 = startWatchdog({ ns: ns2, dir: dir2, plan: "big:3000:4", env: { ROTATE_AT_TOKENS: "4000", ROTATE_KILL_AFTER_S: "0" } });
   try {
-    await sleep(3000);
-    const hbs = (await telemetry(client, ns2)).filter(m => m.type === "heartbeat" && m.context?.size_tokens === 3000);
+    const hbs = await heartbeatsWithin(client, ns2, m => m.context?.size_tokens === 3000);
     expect(hbs.length > 0 && hbs.every(h => h.context.rotation_recommended === false && h.context.tier_threshold_pct === 75), "3000 of 4000 tokens: rotation_recommended:false, tier_threshold_pct 75", hbs.map(h => h.context));
     expect(!/rotation recommended/.test(w2.log()), "no recommendation logged below the threshold", w2.log());
   } finally { await w2.stop(); rmSync(dir2, { recursive: true, force: true }); }
@@ -206,8 +214,7 @@ async function testContextAndRecommend(client) {
   await dispatch(client, ns4, `${ns4}-t1`);
   const w4 = startWatchdog({ ns: ns4, dir: dir4, plan: "big:5000:4", env: { ROTATE_AT_TOKENS: "4000", WATCHDOG_STREAM_JSON: "0" } });
   try {
-    await sleep(3000);
-    const hbs = (await telemetry(client, ns4)).filter(m => m.type === "heartbeat");
+    const hbs = await heartbeatsWithin(client, ns4, () => true);
     expect(hbs.length > 0, "heartbeats still flow with WATCHDOG_STREAM_JSON=0", hbs.length);
   } finally { await w4.stop(); rmSync(dir4, { recursive: true, force: true }); }
 }

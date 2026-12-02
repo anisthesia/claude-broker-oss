@@ -321,7 +321,8 @@
       "types": [
         "question",
         "note",
-        "status"
+        "status",
+        "broker-feedback"
       ],
       "extensions": {
         "question": {
@@ -347,6 +348,17 @@
           ]
         },
         "status": {
+          "fields": [
+            "type",
+            "task_id",
+            "from",
+            "to",
+            "subject",
+            "body",
+            "refs"
+          ]
+        },
+        "broker-feedback": {
           "fields": [
             "type",
             "task_id",
@@ -805,6 +817,82 @@
           }
         }
       ]
+    },
+    "broker-feedback": {
+      "required": [
+        "body"
+      ],
+      "properties": {
+        "subject": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "body": {
+          "type": "object",
+          "required": [
+            "kind",
+            "ns",
+            "details"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "bug",
+                "issue",
+                "suggestion"
+              ]
+            },
+            "ns": {
+              "type": "string",
+              "minLength": 1
+            },
+            "details": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            },
+            "severity": {
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ]
+            },
+            "tool": {
+              "type": "string",
+              "minLength": 1
+            },
+            "endpoint": {
+              "type": "string",
+              "minLength": 1
+            },
+            "evidence": {
+              "type": "string",
+              "maxLength": 2000
+            },
+            "workaround": {
+              "type": "string"
+            }
+          },
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "bug"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "severity"
+            ]
+          },
+          "additionalProperties": false
+        }
+      }
     }
   },
   "extensions": {

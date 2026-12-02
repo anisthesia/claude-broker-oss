@@ -106,6 +106,64 @@ sqlite3 /var/lib/claude-broker/broker.db ".backup '/backups/broker-$(date +%F).d
 Message data is largely ephemeral (auto-pruned after `PRUNE_MAX_AGE_MS`, default 48h). The things
 worth preserving are channel **schemas** and any `PRUNE_EXEMPT` backlog channels.
 
+### Nightly backup (macOS launchd)
+
+`runner/backup-db.sh` does the above safely while the broker runs: a read-only `.backup` of
+`DB_PATH` (env, else the `DB_PATH` line of the checkout's `.env`, else `./broker.db`; relative paths
+from the repo root), the copy switched to `journal_mode=DELETE` so it is one self-contained file,
+`PRAGMA integrity_check` must answer `ok`, then `gzip -9` to `backups/broker-YYYY-MM-DD.db.gz`
+(`backups/` is git-ignored). It keeps the newest `BACKUP_KEEP` (default 14) dailies, and deletes
+old ones only after the new backup succeeded. Any failure exits non-zero and deletes nothing; a
+rerun on the same day replaces that day's file only once the new copy has passed. Other knobs:
+`BACKUP_DIR`, `BACKUP_BUSY_MS` (sqlite busy timeout, default 10000), `SQLITE3`.
+
+**Install** (human step; the job runs as your user at 03:30 local, logs in `worker-logs/`):
+
+```bash
+cd /path/to/claude-broker-oss
+sed "s#/Users/CHANGE-ME/claude-broker-oss#$PWD#g" runner/com.claude.broker.backup.plist.example \
+  > ~/Library/LaunchAgents/com.claude.broker.backup.plist
+plutil -lint ~/Library/LaunchAgents/com.claude.broker.backup.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.claude.broker.backup.plist
+```
+
+A Mac that is asleep at 03:30 runs the job when it wakes. Remove it with
+`launchctl bootout gui/$(id -u)/com.claude.broker.backup`.
+
+**Verify**:
+
+```bash
+launchctl kickstart gui/$(id -u)/com.claude.broker.backup     # run once now
+launchctl print gui/$(id -u)/com.claude.broker.backup | grep -E 'state|last exit code'
+tail -3 worker-logs/backup-db.out.log                         # "... ok: integrity_check=ok messages=N ..."
+ls -lt backups/broker-*.db.gz | head -3
+gunzip -c backups/broker-$(date +%F).db.gz > /tmp/b.db && sqlite3 /tmp/b.db 'PRAGMA integrity_check' && rm /tmp/b.db
+```
+
+A non-zero `last exit code` means the night's backup failed; the reason is in
+`worker-logs/backup-db.err.log` (`FAIL: ...`) and the previous dailies are untouched.
+
+**Restore** (takes every fleet offline for the swap; needs the operator's approval):
+
+```bash
+cd /path/to/claude-broker-oss
+gunzip -c backups/broker-2026-11-24.db.gz > /tmp/restore.db
+sqlite3 /tmp/restore.db 'PRAGMA integrity_check'               # must print: ok
+launchctl bootout gui/$(id -u)/com.claude.broker               # stop the broker (it checkpoints the WAL)
+mkdir -p backups/pre-restore && mv broker.db broker.db-wal broker.db-shm backups/pre-restore/ 2>/dev/null
+# ids must not go backwards: clients (watchdogs, orchestrators) hold since_ids up to the old max
+OLD_MAX=$(sqlite3 -readonly backups/pre-restore/broker.db 'SELECT max(id) FROM messages' 2>/dev/null)
+[ -n "$OLD_MAX" ] && sqlite3 /tmp/restore.db "UPDATE sqlite_sequence SET seq=max(seq,$OLD_MAX) WHERE name='messages'"
+mv /tmp/restore.db broker.db
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.claude.broker.plist
+curl -s localhost:8080/health
+```
+
+Messages posted after the backup are lost; watchdogs and orchestrators reconnect on their own. The
+`sqlite_sequence` bump keeps new message ids above every id a client already saw: without it the
+next ids repeat the lost range and a client whose `since_id` is past the backup's max silently skips
+them. If the old DB is unreadable, set `OLD_MAX` from the last `max_id` you know (e.g. a watchdog log).
+
 ## 7. Housekeeping
 
 A background pruner deletes messages older than `PRUNE_MAX_AGE_MS` every `PRUNE_INTERVAL_MS`.

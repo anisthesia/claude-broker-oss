@@ -183,7 +183,9 @@ node test-inbox.js             # inbox REST endpoint
 
 For schema files and test files:
 
-1. Run `node run-tests.js` before committing (never against the live broker on 8080)
+1. Run `node run-tests.js` before committing (never against the live broker on 8080), **in the
+   foreground** (Bash timeout up to 600000). A headless session exits when its turn ends: never
+   background the suite and end the turn to await it — the task is left uncommitted.
 2. Stage only your files: `git add schemas/ test-*.js setup-schemas*.js workers-*.json docs/`
    (NEVER `git add .` or `git add -A`)
 3. Commit:
