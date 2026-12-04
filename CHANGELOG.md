@@ -7,6 +7,24 @@ All notable changes to this project are documented here. This project adheres to
 
 _Nothing yet._
 
+## [2.5.0] — 2026-12-04
+
+### Added
+- **End a usage-limit backoff early**: a watchdog waiting out a usage limit retries at once on `SIGUSR1`, or at its
+  next tick when a wake file newer than the backoff's start appears in `WATCHDOG_WAKE_DIR` (default
+  `/tmp/watchdog-wake`): `<worker>` wakes one watchdog, `ns-<ns>` every watchdog of a namespace. Without a signal
+  or a fresh file the timing is unchanged, and `SIGUSR1` outside a backoff is ignored.
+- **`guardrails.allow_push_protected`** (workers-config entry, boolean): lets one entry, typically a headless
+  orchestrator, make a plain push to `main`/`master` in its own repo root to a named remote. Force pushes,
+  `--all`/`--mirror`, deletes, wildcard refspecs, URL remotes and pushes from another repo stay denied. The flag
+  is set per entry by `start_worker`, never from the broker's environment.
+
+### Documentation
+- Restart a watchdog with `stop_worker` + `start_worker`, which rebuilds its per-worker environment from the
+  workers-config entry; a bare `tmux respawn-pane` is unsupported.
+- README refreshed; v3 tool counts corrected in `docs/API.md`, `docs/protocol-v3.md` and `CLAUDE.md`
+  (11 v3 tools; profiles of 20, 32 and 45 tools).
+
 ## [2.4.0] — 2026-12-02
 
 ### Added

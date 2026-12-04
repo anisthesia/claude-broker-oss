@@ -25,7 +25,10 @@
 // Config (written by the watchdog into a 0700 dir under ~/.config/claude-broker/guard; it holds no secret):
 //   { "worker": "core", "root": "<worktree toplevel>", "log": "<deny log file>", "broker_port": 8080,
 //     "extra_deny": ["<regex on the Bash command>", { "pattern": "<regex>", "tool": "<regex on tool name>", "reason": "..." }],
-//     "allowed_tools": ["Read", "Bash(git *)", "mcp__tally"] }
+//     "allowed_tools": ["Read", "Bash(git *)", "mcp__tally"], "allow_push_protected": true }
+// allow_push_protected (entry guardrails.allow_push_protected, set only when true) lifts the main/master
+// destination denials of git-push-protected for a plain push from this worktree's own repo to one of its named
+// remotes (protectedPushBlock); --all/--branches/--mirror, wildcards, deletes and every other rule still deny.
 // allowed_tools, when non-empty, is a strict allowlist (broker tools always pass): under bypass mode the
 // CLI's --allowedTools only pre-approves, it restricts nothing, so the hook enforces it.
 // broker_port: the live broker's port (watchdog: BROKER_URL's); default the port of $BROKER_URL, else 8080.
@@ -77,7 +80,7 @@ function context(cfg, input, env) {
   // ~/.config/claude-broker/guard is where the watchdog keeps this hook's config, settings and deny log.
   // ~/.claude/.credentials.json is Claude Code's own login.
   const protectedDirs = [".ssh", ".aws", ".config/gh", ".netrc", ".config/claude-broker", ".claude.json", ".claude/.credentials.json"].map(p => realish(resolve(home, p)));
-  return { home, cwd, root, tmp: tmpRoots(env), protectedDirs, env, brokerPort: brokerPort(cfg, env), hookPath: realish(HOOK_PATH), tmpVars: new Set() };
+  return { home, cwd, root, tmp: tmpRoots(env), protectedDirs, env, brokerPort: brokerPort(cfg, env), allowPushProtected: cfg.allow_push_protected === true, hookPath: realish(HOOK_PATH), tmpVars: new Set() };
 }
 
 // ── Write confinement ────────────────────────────────────────────────────────
@@ -460,9 +463,31 @@ function gitEnv(scope, dir, ctx) {
   return out;
 }
 
+// allow_push_protected: why a push to main/master is NOT covered by the per-entry allow, or null when it is.
+// Covered = a plain push run in this worker's own repo root (no -C elsewhere, --git-dir, --work-tree, GIT_DIR or
+// git config overrides that could redirect it), to one of that repo's named remotes (no URL/path, no --repo,
+// --receive-pack/--exec), creating or updating the branch (no --delete, :main, --prune). Force and wildcard
+// refspecs never reach here: they deny before the destination check.
+function protectedPushBlock(args, pos, dir, workTree, gitDir, scope, sawConfig, ctx) {
+  if (!dir) return "cannot tell which directory it runs in";
+  if (gitDir !== null || workTree) return "--git-dir/--work-tree/GIT_DIR/GIT_WORK_TREE redirects the push";
+  if (sawConfig || Object.keys(scope).some(k => /^GIT_/.test(k))) return "git -c/--config-env or GIT_* variables can redirect the push";
+  const top = gitToplevel(dir);
+  if (!top || !samePath(realish(top), ctx.root)) return `it runs in ${top ? realish(top) : dir}, not this worker's repo root (${ctx.root})`;
+  const bad = args.find(a => gitOpt(a, "delete") || gitOpt(a, "prune") || gitOpt(a, "repo") || gitOpt(a, "receive-pack") || gitOpt(a, "exec") || a === "-d" || (shortCluster(a) && a.includes("d")));
+  if (bad) return `git push ${bad} is not a plain push`;
+  if (pos.slice(1).some(r => r.startsWith(":"))) return "a refspec with an empty source deletes the branch";
+  if (pos.length) {
+    let remotes = [];
+    try { remotes = execFileSync("git", ["-C", top, "remote"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 }).split("\n").filter(Boolean); } catch {}
+    if (!remotes.includes(pos[0])) return `${pos[0]} is not a named remote of this repo (a URL or path pushes to another repository)`;
+  }
+  return null;
+}
+
 // scope: the VAR=val prefixes and exports in force (GIT_DIR, GIT_CONFIG_*); stdin: () => what git reads on stdin.
 function checkGit(argv, dir, ctx, scope = {}, stdin = () => null) {
-  let i = 1, workTree = null, gitDir = null;
+  let i = 1, workTree = null, gitDir = null, sawConfig = false;
   const env = gitEnv(scope, dir, ctx);
   if (env.deny) return env.deny;
   if (env.gitDir !== undefined) gitDir = env.gitDir;
@@ -476,6 +501,7 @@ function checkGit(argv, dir, ctx, scope = {}, stdin = () => null) {
     if (a === "--config-env" && /^alias\./i.test(argv[i + 1] ?? "")) return deny("git-alias", `git --config-env ${argv[i + 1]}: an alias hides the git command from the guardrails; run the command itself`);
     const cv = a === "-c" || a === "--config-env" ? argv[i + 1] ?? "" : a.startsWith("--config-env=") ? a.slice(13) : null;
     if (cv !== null) {
+      sawConfig = true;
       const key = cv.split("=")[0];
       if (/^alias\./i.test(key)) return deny("git-alias", `git ${a} ${cv}: an alias hides the git command from the guardrails; run the command itself`);
       if (GIT_EXEC_KEY.test(key)) return deny("git-hooks-path", `git ${a} ${cv}: ${key} replaces the repository's hooks or runs a program of your choosing; commit with the repository's own hooks`);
@@ -515,11 +541,19 @@ function checkGit(argv, dir, ctx, scope = {}, stdin = () => null) {
       let dst = r.includes(":") ? r.slice(r.indexOf(":") + 1) : r;
       if (dst === "HEAD" && dir) dst = gitBranch(dir) || dst;
       dst = dst.replace(/^refs\/heads\//, "");
-      if (PROTECTED_BRANCHES.has(dst)) return deny("git-push-protected", `pushes to ${dst}; workers push their own branch and the orchestrator merges`);
+      if (PROTECTED_BRANCHES.has(dst)) {
+        if (!ctx.allowPushProtected) return deny("git-push-protected", `pushes to ${dst}; workers push their own branch and the orchestrator merges`);
+        const why = protectedPushBlock(args, pos, dir, workTree, gitDir, scope, sawConfig, ctx);
+        if (why) return deny("git-push-protected", `pushes to ${dst} and allow_push_protected does not cover it: ${why}`);
+      }
     }
     if (!refspecs.length && dir) {
       const b = gitBranch(dir);
-      if (b && PROTECTED_BRANCHES.has(b)) return deny("git-push-protected", `the current branch is ${b}; workers push their own branch and the orchestrator merges`);
+      if (b && PROTECTED_BRANCHES.has(b)) {
+        if (!ctx.allowPushProtected) return deny("git-push-protected", `the current branch is ${b}; workers push their own branch and the orchestrator merges`);
+        const why = protectedPushBlock(args, pos, dir, workTree, gitDir, scope, sawConfig, ctx);
+        if (why) return deny("git-push-protected", `the current branch is ${b} and allow_push_protected does not cover it: ${why}`);
+      }
     }
     return null;
   }

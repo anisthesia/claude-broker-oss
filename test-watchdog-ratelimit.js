@@ -10,6 +10,11 @@
 //   [C] the broker answers the inbox check with HTTP 503 during the backoff: one 'failing (curl exit 22)' line and one
 //       'rate-limit retry was due' line (not one per poll), an idle-polling heartbeat with context.inbox_check.ok
 //       false, nothing launched while it fails, then 'recovered' and the task launches; WATCHDOG_IDLE_HEARTBEAT_S=0 = off
+//   [D] a usage limit that names its reset time is waited out; [E] WATCHDOG_WAKE_SETTLE_S
+//   [F] (cb-2026-12-03-watchdog-limit-wake-tests) a 600 s usage-limit backoff ends early on SIGUSR1 (at once) or on a
+//       <WATCHDOG_WAKE_DIR>/ns-<ns> or /<worker> file newer than its start (next 60 s tick), and the session is retried
+//       once; a stale wake file does not end it; SIGUSR1 while a session runs neither cuts it short nor relaunches it.
+//       Every case points WATCHDOG_WAKE_DIR at the scratch dir, never the real /tmp/watchdog-wake.
 // Driven through a COPY of the real watchdog.sh (own slot dir, DELAY_IDLE=2, no rate-limit jitter) against a stub
 // claude that exits on a 429. Needs no network and no claude binary. Standalone (`node test-watchdog-ratelimit.js`)
 // it starts its own throwaway broker (free port, temp DB); under run-tests.js it uses the scratch BROKER_URL.
@@ -19,7 +24,7 @@ import { checkEnv } from "./test-lib/hermetic.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { spawn } from "child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, chmodSync, existsSync, rmSync, symlinkSync, statSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, chmodSync, existsSync, rmSync, symlinkSync, statSync, utimesSync } from "fs";
 import { createServer, request } from "http";
 import { createServer as netServer } from "net";
 import { tmpdir } from "os";
@@ -105,6 +110,7 @@ function prepareWatchdogCopy() {
 //          not exist when the test launched the watchdog (the names it saw are in $FAKE_DIR/curl-before). In a full run every
 //          suite shares one secret, so other watchdogs' configs (leftovers, or still running) hold it too — never touch those.
 //   ok     post a PASS result for every task id in $FAKE_TASKS (space-separated), exit 0
+//   slow   append "start <ms>" to $FAKE_DIR/slow, sleep 6 s, append "end <ms>", then as ok (a session still running)
 // Every launch appends "launch <n> <action> <epoch ms>" to $FAKE_DIR/launches.
 function freshDir() {
   const dir = mkdtempSync(join(SCRATCH, "w-"));
@@ -125,14 +131,17 @@ rlreset() { node -e '
                                          : "You\\x27ve hit your 5-hour limit · resets " + t + " (UTC)";
   require("fs").writeFileSync(process.env.FAKE_DIR + "/reset", String(at));
   console.log(JSON.stringify({ type: "result", subtype: "success", is_error: true, result: text }));' "$1"; exit 1; }
+ok() { for t in $FAKE_TASKS; do
+        node -e 'fetch(process.env.BROKER_URL+"/messages",{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+process.env.BROKER_SECRET},body:JSON.stringify({channel:process.argv[1],sender:"qa",content:JSON.stringify({type:"result",task_id:process.argv[2],from:"qa",to:"orchestrator",subject:"fake",summary:"PASS — fake"})})}).then(r=>process.exit(r.ok?0:1))' "$FAKE_STATUS" "$t"
+      done; exit 0; }
 case "$act" in
   rl) rl ;;
   rlreset) rlreset hour ;;
   rlweek) rlreset week ;;
   rlrm) for f in /tmp/watchdog-curl-*; do [[ -f "$f" ]] && ! grep -qxF "$f" "$FAKE_DIR/curl-before" && grep -qF "$BROKER_SECRET" "$f" && rm -f "$f" && echo "$f" > "$FAKE_DIR/removed"; done; rl ;;
-  ok) for t in $FAKE_TASKS; do
-        node -e 'fetch(process.env.BROKER_URL+"/messages",{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+process.env.BROKER_SECRET},body:JSON.stringify({channel:process.argv[1],sender:"qa",content:JSON.stringify({type:"result",task_id:process.argv[2],from:"qa",to:"orchestrator",subject:"fake",summary:"PASS — fake"})})}).then(r=>process.exit(r.ok?0:1))' "$FAKE_STATUS" "$t"
-      done; exit 0 ;;
+  ok) ok ;;
+  slow) echo "start $(node -e 'process.stdout.write(String(Date.now()))')" >> "$FAKE_DIR/slow"; sleep 6
+        echo "end $(node -e 'process.stdout.write(String(Date.now()))')" >> "$FAKE_DIR/slow"; ok ;;
 esac
 exit 0
 `);
@@ -150,7 +159,9 @@ function startWatchdog({ ns, dir, plan, tasks, brokerUrl = BASE_URL, env = {} })
       FAKE_DIR: dir, FAKE_PLAN: plan, FAKE_STATUS: `${ns}-status`, FAKE_TASKS: tasks,
       RUNNER_USAGE_DIR: join(dir, "usage"), WATCHDOG_USAGE_DIR: "", USAGE_PRICES_FILE: "",
       WATCHDOG_JITTER_MAX: "0", WATCHDOG_HEARTBEAT_INTERVAL: "1", WATCHDOG_MCP: "0", WATCHDOG_DONE_GRACE_S: "0", ROTATE_AT_TOKENS: "0",
-      WATCHDOG_DELAY_RATE_LIMIT: "1", WATCHDOG_RATE_LIMIT_MAX_S: "3", WATCHDOG_RATE_LIMIT_CAP: "0", WATCHDOG_DELAY_CRASH: "1", ...env,
+      WATCHDOG_DELAY_RATE_LIMIT: "1", WATCHDOG_RATE_LIMIT_MAX_S: "3", WATCHDOG_RATE_LIMIT_CAP: "0", WATCHDOG_DELAY_CRASH: "1",
+      WATCHDOG_WAKE_DIR: join(SCRATCH, "wake-default"),   // never the real /tmp/watchdog-wake
+      ...env,
     },
   });
   let out = "";
@@ -164,7 +175,7 @@ function startWatchdog({ ns, dir, plan, tasks, brokerUrl = BASE_URL, env = {} })
   const stop = async () => {
     if (!exited) { p.kill("SIGTERM"); const end = Date.now() + 8000; while (!exited && Date.now() < end) await sleep(100); if (!exited) p.kill("SIGKILL"); }
   };
-  return { log: () => out, waitFor, stop };
+  return { pid: p.pid, alive: () => !exited, log: () => out, waitFor, stop };
 }
 
 const launches = (dir) => existsSync(join(dir, "launches")) ? readFileSync(join(dir, "launches"), "utf8").trim().split("\n").filter(Boolean).map(l => { const [, n, act, ms] = l.split(" "); return { n: +n, act, ms: +ms }; }) : [];
@@ -342,6 +353,103 @@ async function testWakeSettle(client) {
   } finally { await w.stop(); }
 }
 
+// ─── F. waking a usage-limit backoff early ─────────────────────────────────────
+
+// A 600 s backoff (WATCHDOG_DELAY_RATE_LIMIT=600, no jitter) that only a wake can end within the case. _rl_wait sleeps in
+// ticks of at most 60 s: SIGUSR1 ends the tick at once, a wake file is seen at the end of the first tick (~60 s). All
+// sub-cases run in parallel, each with its own WATCHDOG_WAKE_DIR, so the case costs one tick, not one per sub-case.
+async function testBackoffWake(client) {
+  console.log("\n[F] a usage-limit backoff ends early on SIGUSR1 or a fresh wake file, retries once; a stale file or a USR1 mid-session changes nothing");
+  const LONG = { WATCHDOG_DELAY_RATE_LIMIT: "600", WATCHDOG_RATE_LIMIT_MAX_S: "600" };
+  const wakeDir = (tag) => { const d = join(SCRATCH, `wake-${tag}`); mkdirSync(d, { recursive: true }); return d; };
+  const backingOff = (w) => w.waitFor(/RATE LIMITED — backing off 600s/, 20_000);
+  // bash 3.2's -nt compares whole seconds: a touch in the second the backoff mark is made would not count, so touch later.
+  const afterMark = () => sleep(2000);
+  const doneTasks = async (ns, id) => { const end = Date.now() + 10_000; let r = []; while (Date.now() < end) { r = await results(client, ns); if (r.includes(id)) break; await sleep(200); } return r; };
+
+  const signal = async () => {
+    const ns = `rs${TAG}`, dir = freshDir(), wake = wakeDir("usr1");
+    await dispatch(client, ns, `${ns}-t1`);
+    const w = startWatchdog({ ns, dir, plan: "rl,ok", tasks: `${ns}-t1`, env: { ...LONG, WATCHDOG_WAKE_DIR: wake } });
+    try {
+      expect(await backingOff(w), "usr1: the rate-limited session backs off 600s", w.log().slice(-1200));
+      await afterMark();
+      // The documented command: kill -USR1 "$(cat /tmp/watchdog-<worker>-<inbox>.lock)".
+      const lock = `/tmp/watchdog-qa-${ns}-qa.lock`;
+      const pid = existsSync(lock) ? parseInt(readFileSync(lock, "utf8"), 10) : NaN;
+      expect(pid === w.pid, "usr1: the lock file holds the watchdog's PID", { lock, pid, wd: w.pid });
+      const t0 = Date.now(); process.kill(pid, "SIGUSR1");
+      const ls = await waitLaunches(dir, 2, 20_000);
+      expect(/usage-limit backoff ended early \(SIGUSR1\) — retrying the session once/.test(w.log()), "usr1: the early end is logged with its reason", w.log().slice(-1200));
+      expect(ls.length >= 2 && ls[1].act === "ok" && ls[1].ms - t0 < 10_000, "usr1: the session is retried within seconds, not after 600s", { waited_ms: ls[1] && ls[1].ms - t0, ls });
+      const done = await doneTasks(ns, `${ns}-t1`);
+      expect(done.includes(`${ns}-t1`), "usr1: the retried session handles the task", done);
+      await sleep(3000);
+      expect(launches(dir).length === 2 && w.alive(), "usr1: retried once (2 launches in all), the watchdog keeps running", { ls: launches(dir), alive: w.alive() });
+    } finally { await w.stop(); }
+  };
+
+  const wakeFile = async (kind) => {
+    const ns = `${kind === "ns" ? "rn" : "rk"}${TAG}`, dir = freshDir(), wake = wakeDir(kind);
+    const file = join(wake, kind === "ns" ? `ns-${ns}` : "qa");
+    await dispatch(client, ns, `${ns}-t1`);
+    const w = startWatchdog({ ns, dir, plan: "rl,ok", tasks: `${ns}-t1`, env: { ...LONG, WATCHDOG_WAKE_DIR: wake } });
+    try {
+      expect(await backingOff(w), `${kind} file: the rate-limited session backs off 600s`, w.log().slice(-1200));
+      await afterMark();
+      const t0 = Date.now(); writeFileSync(file, "");
+      const ls = await waitLaunches(dir, 2, 80_000);
+      const why = new RegExp(`usage-limit backoff ended early \\(wake file ${file.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}\\)`);
+      expect(why.test(w.log()), `${kind} file: the early end is logged with the file`, w.log().slice(-1200));
+      expect(ls.length >= 2 && ls[1].act === "ok" && ls[1].ms - t0 < 75_000, `${kind} file: the session is retried at the next tick (<= ~60s), not after 600s`, { waited_ms: ls[1] && ls[1].ms - t0, ls });
+      const done = await doneTasks(ns, `${ns}-t1`);
+      expect(done.includes(`${ns}-t1`), `${kind} file: the retried session handles the task`, done);
+      expect(existsSync(file), `${kind} file: the wake file is not consumed`, file);
+      await sleep(3000);
+      expect(launches(dir).length === 2, `${kind} file: retried once (2 launches in all)`, launches(dir));
+    } finally { await w.stop(); }
+  };
+
+  const stale = async () => {
+    const ns = `rz${TAG}`, dir = freshDir(), wake = wakeDir("stale");
+    // Both names a wake would match, two minutes older than any backoff start.
+    const old = new Date(Date.now() - 120_000);
+    for (const f of [join(wake, `ns-${ns}`), join(wake, "qa")]) { writeFileSync(f, ""); utimesSync(f, old, old); }
+    await dispatch(client, ns, `${ns}-t1`);
+    const w = startWatchdog({ ns, dir, plan: "rl,ok", tasks: `${ns}-t1`, env: { ...LONG, WATCHDOG_WAKE_DIR: wake } });
+    try {
+      expect(await backingOff(w), "stale file: the rate-limited session backs off 600s", w.log().slice(-1200));
+      await sleep(70_000);   // past the first 60 s tick, where a fresh file would have ended it
+      expect(!/backoff ended early/.test(w.log()) && launches(dir).length === 1, "stale file: wake files older than the backoff start do not end it", { ls: launches(dir), log: w.log().slice(-800) });
+    } finally { await w.stop(); }
+  };
+
+  const midSession = async () => {
+    const ns = `rm${TAG}`, dir = freshDir(), wake = wakeDir("live");
+    await dispatch(client, ns, `${ns}-t1`);
+    const w = startWatchdog({ ns, dir, plan: "slow", tasks: `${ns}-t1`, env: { ...LONG, WATCHDOG_WAKE_DIR: wake } });
+    try {
+      const slowLines = () => existsSync(join(dir, "slow")) ? readFileSync(join(dir, "slow"), "utf8") : "";
+      const s0 = Date.now() + 20_000; while (Date.now() < s0 && !/^start /m.test(slowLines())) await sleep(100);
+      expect(/^start /m.test(slowLines()), "mid-session: the slow session started", w.log().slice(-800));
+      await sleep(1500);
+      const cut = w.log().length;
+      process.kill(w.pid, "SIGUSR1");
+      expect(await w.waitFor(/clean exit/, 20_000), "mid-session: the session ends with its own clean exit", w.log().slice(cut));
+      const [st, en] = ["start", "end"].map(k => +((slowLines().match(new RegExp(`^${k} (\\d+)`, "m")) || [])[1] || 0));
+      expect(en > 0 && en - st >= 5900, "mid-session: the session ran to its end (not cut short)", { start: st, end: en });
+      await sleep(4000);
+      const after = w.log().slice(cut);
+      expect(launches(dir).length === 1, "mid-session: no second session is launched", launches(dir));
+      expect(!/crash|exit 138|backoff ended early/i.test(after) && w.alive(), "mid-session: no crash read from the interrupted wait, the watchdog keeps running", after.slice(-1200));
+      const done = await doneTasks(ns, `${ns}-t1`);
+      expect(done.includes(`${ns}-t1`), "mid-session: the session's result is posted", done);
+    } finally { await w.stop(); }
+  };
+
+  await Promise.all([signal(), wakeFile("ns"), wakeFile("worker"), stale(), midSession()]);
+}
+
 async function main() {
   await startBroker();
   console.log(`[watchdog-ratelimit] broker: ${BASE_URL}  tag: ${TAG}${process.env.RL_TEST_WATCHDOG ? `  watchdog: ${process.env.RL_TEST_WATCHDOG}` : ""}`);
@@ -354,6 +462,7 @@ async function main() {
     await testInboxErrors(client);
     await testResetWait(client);
     await testWakeSettle(client);
+    await testBackoffWake(client);
   } finally {
     await client.close().catch(() => {});
     try { for (const f of readdirSync("/tmp")) if (f.startsWith("watchdog-qa-") && f.includes(TAG)) rmSync(join("/tmp", f), { force: true }); } catch {}

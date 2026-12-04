@@ -742,6 +742,29 @@ every `WATCHDOG_IDLE_HEARTBEAT_S`; the `<ns>-rate-limits` event carries the whol
 later than the normal backoff, or none named (a plain 429 or 529), keeps the doubling backoff. The weekly and
 per-model wordings (`hit your weekly limit`, `hit your Opus limit`) count as rate limits too.
 
+**Waking a usage-limit backoff early** (e.g. after switching the seat to another account). Both rate-limit waits
+(the named-reset wait above and the doubling backoff) sleep in ticks of at most 60 s and can be ended early:
+
+```bash
+kill -USR1 "$(cat /tmp/watchdog-<worker>-<inbox>.lock)"            # one watchdog (the lock file holds its PID) — ends at once
+mkdir -p /tmp/watchdog-wake && touch /tmp/watchdog-wake/ns-<ns>   # every watchdog of namespace <ns> — at its next tick
+touch /tmp/watchdog-wake/<worker>                                 # one watchdog, by name — at its next tick
+```
+
+The wake directory is `WATCHDOG_WAKE_DIR` (default `/tmp/watchdog-wake`). The watchdog creates it at its first
+backoff, so `mkdir -p` it before the first touch if no watchdog has backed off yet. A wake file counts only when it is
+newer than the backoff's start (whole seconds) and is never consumed: one touch wakes every watchdog backing off at
+that moment, a stale file wakes none. A woken watchdog logs `usage-limit backoff ended early (<reason>) — retrying the
+session once` and retries the session once; a limit still in force backs off again as usual (the backoff keeps
+doubling). Without a signal or a fresh file the timing is unchanged. SIGUSR1 outside a backoff is ignored: a session
+that is running is neither cut short nor relaunched, and the watchdog keeps running. Opt-in
+`WATCHDOG_RATE_LIMIT_ACCOUNT_CHECK=1` also ends the wait when `claude auth status` (email + orgId, checked about every
+5 min, 10 s time box, an unreadable status skipped) differs from the account at backoff start; default 0 never calls
+it. To restart a watchdog without losing its per-worker environment (model routing, tools, guardrails, MCP servers,
+`CLAUDE_MODEL`, `WATCHDOG_NAMESPACE`, the broker's `WATCHDOG_*`), use `stop_worker` + `start_worker`: `start_worker`
+rebuilds all of it from the workers-config entry. A bare `tmux respawn-pane` is unsupported. Covered by
+`test-watchdog-ratelimit.js` [F] (~75 s, sub-cases in parallel).
+
 **Wake settle** (`WATCHDOG_WAKE_SETTLE_S`, default 0 = off; workers-config entry `"wake_settle_s": <0..3600>`).
 Inbox work that lands while the watchdog is idle waits up to that many seconds for more before the session
 launches, so a burst of worker results wakes an orchestrator once instead of once per message. Work already
@@ -1022,8 +1045,22 @@ through one opt-in key on its `WORKERS_CONFIG` entry: `"orchestrator_credential"
 - **Guardrail verdicts** (only if guardrails are on for the entry; core's check in the root main checkout):
   `git merge --no-ff worker/core` ALLOW (also with `-m …`), `git merge --abort` ALLOW,
   `git -C <worker worktree> merge main` DENY (write-outside-worktree), `git push origin main` DENY
-  (git-push-protected). The orchestrator refreshes worker worktrees another way (the worker merges main itself) or
-  gets an extra allow.
+  (git-push-protected) unless the entry sets `guardrails.allow_push_protected: true` (below). The orchestrator
+  refreshes worker worktrees another way (the worker merges main itself).
+- **Pushing main (`guardrails.allow_push_protected`).** A boolean on the workers-config entry (meant for a single headless orchestrator
+  entry, so it can push main after review + QA). `start_worker` turns it into
+  `WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED=1` (always set per entry, `""` without it, so the broker env never
+  applies it to every entry; a non-boolean is ignored with a broker warning), and the watchdog writes
+  `allow_push_protected: true` into the hook config. It lifts only the main/master destination denials of
+  git-push-protected, for a plain push run in the entry's own repo root to one of that repo's named remotes:
+  `git push origin main`, `git push origin <sha>:main`, `git push origin HEAD:refs/heads/main`, and a bare
+  `git push` with main checked out. Still denied with the flag: `-f`/`--force`/`--force-with-lease`/`+main`
+  (git-force-push); `--all`/`--mirror`/`--branches`, wildcard refspecs, `:main`/`--delete`/`-d`, a URL or path
+  remote or an unknown remote name, a push from another repo (`git -C`, `cd`, cwd), `--git-dir`/`GIT_DIR`/`git -c`
+  (git-push-protected); `--no-verify` (git-no-verify); `update-ref`, `branch -D`/`-f` on main
+  (git-branch-protected); every other rule is unchanged. The hook config is written at launch, so setting or
+  clearing the flag takes effect only after `stop_worker` + `start_worker` (a watchdog restart). Tests:
+  `test-guardrail-hooks.js` [2b], [5], [7].
 - **Launch.** The inbox is `<ns>-orchestrator`: any message after the cursor from a sender not in its self-senders
   launches a session. Questions on `<ns>-status` do not wake it by themselves; the orchestration loop's wake note
   relays them. A change reaches a running orchestrator only after its watchdog restarts.
@@ -1181,7 +1218,7 @@ as a different worktree. "tmp" is `/tmp`, `/private/tmp`, `/var/tmp`, `$TMPDIR` 
 | Rule | Denies |
 |---|---|
 | `git-force-push` | `git push` with `--force`, `-f` (also inside a cluster such as `-uf`), `--force-with-lease[=…]`, `--force-if-includes`, or a `+refspec` |
-| `git-push-protected` | a push whose destination is `main` or `master` (`origin main`, `HEAD:main`, `x:refs/heads/master`), `--all` or `--mirror`, and a bare `git push` / `git push origin HEAD` while `main` or `master` is checked out |
+| `git-push-protected` | a push whose destination is `main` or `master` (`origin main`, `HEAD:main`, `x:refs/heads/master`), `--all` or `--mirror`, and a bare `git push` / `git push origin HEAD` while `main` or `master` is checked out. An entry with `guardrails.allow_push_protected: true` may make a plain push to main/master from its own repo root (see "Pushing main") |
 | `git-reset-hard` | `git reset --hard` whose repo (`-C`, `--work-tree`, any `cd` earlier on the line) is outside the worktree and outside tmp |
 | `git-clean-force` | `git clean -f` / `--force` with the same target check |
 | `rm-outside-worktree` | `rm` with `-r` / `-R` / `-f` on a target that is not strictly inside the worktree or tmp. Also denied: the worktree root itself, a target with a variable the hook cannot resolve (`$HOME`, `$PWD`, `$TMPDIR` are resolved), and `xargs rm -rf` (its targets cannot be seen) |

@@ -165,6 +165,9 @@
 #                   ~/.config/claude-broker/orchestrator.token, mode 600, outside the repo). Never inherited.
 #   WATCHDOG_GUARDRAILS_HOOK  path to guardrails.mjs (default: hooks/ next to this script)
 #   WATCHDOG_GUARDRAILS_EXTRA_DENY  the config entry's guardrails.extra_deny (JSON array), set by start_worker
+#   WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED  1: the config entry has guardrails.allow_push_protected: true (set by
+#                   start_worker): the hook allows a plain non-force push to main/master from this worker's own repo
+#                   root (rule git-push-protected only). Any other value: unchanged.
 #   WATCHDOG_ALLOWED_TOOLS / WATCHDOG_DISALLOWED_TOOLS  the config entry's allowed_tools / disallowed_tools
 #                   (JSON arrays), set by start_worker: --allowedTools / --disallowedTools (sdk: the
 #                   runner's allowedTools / disallowedTools). With guardrails on, allowed_tools is enforced
@@ -198,6 +201,19 @@
 #                   same second. While waiting: an idle-polling heartbeat with context.backoff {reason "usage-limit", resume_at}
 #                   every WATCHDOG_IDLE_HEARTBEAT_S. A reset no later than the normal backoff, or none named, keeps the
 #                   doubling backoff. 0 = always the doubling backoff.
+#   Waking a usage-limit backoff early (e.g. after switching accounts): the wait ends within ~60s, the session is retried
+#                   once, and a limit still in force backs off again as usual. Either:
+#                     kill -USR1 "$(cat /tmp/watchdog-<worker>-<inbox>.lock)"   one watchdog (the lock file holds its PID)
+#                     mkdir -p /tmp/watchdog-wake && touch /tmp/watchdog-wake/ns-<ns>   every watchdog of namespace <ns>
+#                     touch /tmp/watchdog-wake/<worker>                               one watchdog, by name
+#                   A wake file counts when it is newer than the backoff's start, so it is never consumed: one touch wakes
+#                   every watchdog backing off at that moment, and a stale file wakes none. SIGUSR1 outside a backoff is
+#                   ignored (it no longer kills the watchdog).
+#   WATCHDOG_WAKE_DIR  directory of those wake files (default /tmp/watchdog-wake; created by the watchdog at the first
+#                   backoff, so a seat may need the mkdir -p above before its first touch)
+#   WATCHDOG_RATE_LIMIT_ACCOUNT_CHECK  1: during a usage-limit backoff, every ~5 min compare `claude auth status`
+#                   (email + orgId) with the account at backoff start and end the wait if it changed (10s time box; an
+#                   unreadable status is skipped). Default 0: auth status is never called.
 #                   "overloaded" (HTTP 529) is a rate limit, on this path — not a transient error below.
 #   WATCHDOG_TRANSIENT_CAP  consecutive sessions that failed (non-zero exit or an is_error result) on a transient
 #                   model-API error before the watchdog stops (default 6; 0 = never). Matched on error text only
@@ -715,7 +731,7 @@ if [[ "$GUARDRAILS" -eq 1 ]]; then
   # the hook denies sessions every read and write there, and /tmp is writable by any session. The CLI hook
   # command carries the config inline (--cfg-b64), so nothing the session writes later changes its rules; the
   # SDK runner reads the cfg file once at launch. The config holds no secret (worker, root, log, broker_port,
-  # extra_deny, allowed_tools): the --cfg-b64 argument is visible in ps.
+  # extra_deny, allowed_tools, allow_push_protected): the --cfg-b64 argument is visible in ps.
   _GUARD_BASE="${WATCHDOG_GUARD_DIR:-$HOME/.config/claude-broker/guard}"
   if ! { mkdir -p "$_GUARD_BASE" && chmod 700 "$_GUARD_BASE" && _GUARD_DIR=$(mktemp -d "$_GUARD_BASE/${WORKER_AS//[^A-Za-z0-9_.-]/-}-XXXXXX"); }; then
     echo "[watchdog:$WORKER] ERROR: guardrails $GUARDRAILS_REASON but the guard dir cannot be created under $_GUARD_BASE" >&2; exit 1
@@ -724,16 +740,17 @@ if [[ "$GUARDRAILS" -eq 1 ]]; then
   _GUARD_CFG="$_GUARD_DIR/config.json"; _GUARD_LOG="$_GUARD_DIR/deny.log"; _GUARD_SETTINGS="$_GUARD_DIR/settings.json"
   : > "$_GUARD_LOG"; : > "$_GUARD_CFG"; : > "$_GUARD_SETTINGS"; chmod 600 "$_GUARD_CFG" "$_GUARD_SETTINGS" "$_GUARD_LOG"
   node -e '
-    const fs = require("fs"), [cfgPath, setPath, worker, root, log, extra, allowed, nodeBin, hook, brokerUrl] = process.argv.slice(1);
+    const fs = require("fs"), [cfgPath, setPath, worker, root, log, extra, allowed, nodeBin, hook, brokerUrl, allowPush] = process.argv.slice(1);
     const arr = (s, label) => { if (!s) return []; try { const a = JSON.parse(s); if (Array.isArray(a)) return a; } catch {}
                                 console.error(`WARN: ${label} is not a JSON array — ignored`); return []; };
     let broker_port = 8080; try { const u = new URL(brokerUrl); broker_port = Number(u.port) || (u.protocol === "https:" ? 443 : 80); } catch {}
-    const cfg = JSON.stringify({ worker, root, log, broker_port, extra_deny: arr(extra, "WATCHDOG_GUARDRAILS_EXTRA_DENY"), allowed_tools: arr(allowed, "WATCHDOG_ALLOWED_TOOLS") });
+    const cfg = JSON.stringify({ worker, root, log, broker_port, extra_deny: arr(extra, "WATCHDOG_GUARDRAILS_EXTRA_DENY"), allowed_tools: arr(allowed, "WATCHDOG_ALLOWED_TOOLS"),
+                               ...(allowPush === "1" ? { allow_push_protected: true } : {}) });
     fs.writeFileSync(cfgPath, cfg + "\n");
     const q = (s) => "\x27" + String(s).replace(/\x27/g, "\x27\\\x27\x27") + "\x27";
     const command = [nodeBin, hook, "--cfg-b64", Buffer.from(cfg).toString("base64")].map(q).join(" ");
     fs.writeFileSync(setPath, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command, timeout: 30 }] }] } }) + "\n");
-  ' "$_GUARD_CFG" "$_GUARD_SETTINGS" "$WORKER_AS" "$_GUARD_ROOT" "$_GUARD_LOG" "${WATCHDOG_GUARDRAILS_EXTRA_DENY:-}" "$ALLOWED_JSON" "$NODE_BIN" "$GUARD_HOOK" "$BROKER_URL" 2>&1 \
+  ' "$_GUARD_CFG" "$_GUARD_SETTINGS" "$WORKER_AS" "$_GUARD_ROOT" "$_GUARD_LOG" "${WATCHDOG_GUARDRAILS_EXTRA_DENY:-}" "$ALLOWED_JSON" "$NODE_BIN" "$GUARD_HOOK" "$BROKER_URL" "${WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED:-}" 2>&1 \
     | while IFS= read -r _l; do echo "[watchdog:$WORKER] $_l"; done
   _GUARD_ARGS=(--settings "$_GUARD_SETTINGS")
 fi
@@ -1427,10 +1444,58 @@ _acquire_slot() {
 }
 _release_slot() { [[ -n "$_SLOT_FILE" ]] && rm -f "$_SLOT_FILE"; _SLOT_FILE=""; }
 
-_cleanup() { rm -f "$LOCK_FILE" "$_CURL_CFG" "$_MCP_CFG" "$_GUARD_CFG" "$_GUARD_LOG" "$_GUARD_SETTINGS" "$ROTATE_FLAG" "$ROTATE_FLAG.count"; [[ -n "$_GUARD_DIR" ]] && rm -rf "$_GUARD_DIR"; [[ -n "$_ORCH_DIR" ]] && rm -rf "$_ORCH_DIR"; _release_slot; }
+_cleanup() { rm -f "$LOCK_FILE" "$_CURL_CFG" "$_MCP_CFG" "$_GUARD_CFG" "$_GUARD_LOG" "$_GUARD_SETTINGS" "$ROTATE_FLAG" "$ROTATE_FLAG.count" ${_WAKE_MARK:+"$_WAKE_MARK"}; [[ -n "$_GUARD_DIR" ]] && rm -rf "$_GUARD_DIR"; [[ -n "$_ORCH_DIR" ]] && rm -rf "$_ORCH_DIR"; _release_slot; }
 trap '_cleanup; echo "[watchdog:$WORKER] stopping"; exit 0' INT TERM
 # After a session: with --once, exit instead of waiting for the next one.
 _pause() { if [[ $ONCE -eq 1 ]]; then _cleanup; echo "[watchdog:$WORKER] --once: session complete — exiting"; exit 0; fi; sleep "$1"; }
+
+# ── Usage-limit backoff wake (header: "Waking a usage-limit backoff early") ───
+WAKE_DIR="${WATCHDOG_WAKE_DIR:-/tmp/watchdog-wake}"
+RL_ACCOUNT_CHECK=0; [[ "${WATCHDOG_RATE_LIMIT_ACCOUNT_CHECK:-0}" == "1" ]] && RL_ACCOUNT_CHECK=1
+_WAKE=0; _WAKE_WHY=""; _WAKE_MARK=""
+trap '_WAKE=1' USR1
+# "email|orgId" of the logged-in account ("" when unknown), time-boxed to 10s.
+_rl_account() {
+  [[ -n "$NODE_BIN" ]] || return 0
+  "$NODE_BIN" -e 'const r = require("child_process").spawnSync(process.argv[1], ["auth", "status"], { encoding: "utf8", timeout: 10000 });
+    try { const j = JSON.parse(r.stdout); if (j.email || j.orgId) process.stdout.write(`${j.email || ""}|${j.orgId || ""}`); } catch {}' "$CLAUDE" 2>/dev/null
+}
+# Sleep out a usage-limit backoff of $1 seconds in ticks of at most 60s. $2=1: also emit the idle-polling heartbeat
+# (context.backoff, resume_at $3) every IDLE_HB_S, as the named-reset wait always has. Returns 0 when the time ran out,
+# 1 when woken early (SIGUSR1, a wake file newer than the start, or WATCHDOG_RATE_LIMIT_ACCOUNT_CHECK), reason in _WAKE_WHY.
+_rl_wait() {
+  local until=$(( $(date +%s) + $1 )) hb=$2 resume=$3 hb_s=$IDLE_HB_S next_hb=0 n=0 acct="" now left t
+  [[ $hb_s -gt 0 ]] || hb_s=300
+  _WAKE=0; _WAKE_WHY=""
+  mkdir -p "$WAKE_DIR" 2>/dev/null
+  _WAKE_MARK=$(mktemp "${TMPDIR:-/tmp}/watchdog-wake-mark.XXXXXX" 2>/dev/null) || _WAKE_MARK=""
+  [[ $RL_ACCOUNT_CHECK -eq 1 ]] && acct=$(_rl_account)
+  while :; do
+    now=$(date +%s); left=$(( until - now )); [[ $left -gt 0 ]] || break
+    if [[ $hb -eq 1 && $IDLE_HB_S -gt 0 && $now -ge $next_hb ]]; then
+      emit_heartbeat "idle-polling" "" "$(printf ',"backoff":{"reason":"usage-limit","resume_at":"%s"}' "$resume")"; next_hb=$(( now + hb_s ))
+    fi
+    t=$left; [[ $t -gt 60 ]] && t=60; [[ $hb -eq 1 && $IDLE_HB_S -gt 0 && $(( next_hb - now )) -lt $t ]] && t=$(( next_hb - now ))
+    [[ $t -gt 0 ]] || t=1
+    sleep "$t" & local _slp=$!; wait "$_slp" 2>/dev/null; { kill "$_slp" && wait "$_slp"; } 2>/dev/null
+    if [[ $_WAKE -eq 1 ]]; then _WAKE_WHY="SIGUSR1"; break; fi
+    if [[ -n "$_WAKE_MARK" ]]; then
+      if [[ -n "$NAMESPACE" && "$WAKE_DIR/ns-$NAMESPACE" -nt "$_WAKE_MARK" ]]; then _WAKE_WHY="wake file $WAKE_DIR/ns-$NAMESPACE"; break; fi
+      if [[ "$WAKE_DIR/$SAFE_NAME" -nt "$_WAKE_MARK" ]]; then _WAKE_WHY="wake file $WAKE_DIR/$SAFE_NAME"; break; fi
+    fi
+    n=$(( n + 1 ))
+    if [[ $RL_ACCOUNT_CHECK -eq 1 && $(( n % 5 )) -eq 0 ]]; then
+      local cur; cur=$(_rl_account)
+      if [[ -n "$cur" && -n "$acct" && "$cur" != "$acct" ]]; then _WAKE_WHY="claude account changed"; break; fi
+      [[ -z "$acct" ]] && acct=$cur
+    fi
+  done
+  rm -f "$_WAKE_MARK"; _WAKE_MARK=""; _WAKE=0
+  if [[ -n "$_WAKE_WHY" ]]; then
+    echo "[watchdog:$WORKER] usage-limit backoff ended early ($_WAKE_WHY) — retrying the session once"; return 1
+  fi
+  return 0
+}
 
 _JMAX=${WATCHDOG_JITTER_MAX:-20}
 if [[ "$_JMAX" -gt 0 ]]; then _JITTER=$(( RANDOM % _JMAX )); [[ $_JITTER -gt 0 ]] && sleep "$_JITTER"; fi
@@ -1674,6 +1739,8 @@ while true; do
   echo "[watchdog:$WORKER] session pid $_BGPID, monitor pid $_TPID"
 
   wait "$_BGPID" 2>/dev/null; _WAIT_CODE=$?
+  # A trapped SIGUSR1 (backoff wake) interrupts `wait` with >128 while the session still runs: wait again.
+  while [[ $_WAIT_CODE -gt 128 ]] && kill -0 "$_BGPID" 2>/dev/null; do wait "$_BGPID" 2>/dev/null; _WAIT_CODE=$?; done
   kill "$_TPID" 2>/dev/null; wait "$_TPID" 2>/dev/null || true
   # A timeout or rotation kill already flagged wins over done-idle (the monitor breaks on the first kill).
   DONE_IDLE=false; IDLE_TRIGGER=""
@@ -1895,14 +1962,10 @@ while true; do
     if [[ $_UNTIL_RESET -eq 1 && $ONCE -eq 0 ]]; then
       # Hours, not minutes: keep the watchdog visible (state idle-polling, context.backoff) every idle-heartbeat interval.
       _RESUME=$(date -u -r "$RL_RETRY_AT" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$RL_RETRY_AT" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "")
-      _HB_S=$IDLE_HB_S; [[ $_HB_S -gt 0 ]] || _HB_S=300
-      while :; do
-        _LEFT=$(( RL_RETRY_AT - $(date +%s) )); [[ $_LEFT -gt 0 ]] || break
-        [[ $IDLE_HB_S -gt 0 ]] && emit_heartbeat "idle-polling" "" "$(printf ',"backoff":{"reason":"usage-limit","resume_at":"%s"}' "$_RESUME")"
-        [[ $_LEFT -gt $_HB_S ]] && _LEFT=$_HB_S
-        sleep "$_LEFT"
-      done
+      _rl_wait $(( RL_RETRY_AT - $(date +%s) )) 1 "$_RESUME" || RL_RETRY_AT=$(date +%s)
       IDLE_HB_AT=$(date +%s)
+    elif [[ $ONCE -eq 0 ]]; then
+      _rl_wait "$WAIT" 0 "" || RL_RETRY_AT=$(date +%s)
     else
       _pause $WAIT
     fi

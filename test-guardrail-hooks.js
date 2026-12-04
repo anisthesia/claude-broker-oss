@@ -10,6 +10,8 @@
 //      repo are denied; scratch brokers, `kill $BP` of a `BP=$!` job, and other repos' dev servers pass
 //      read-only commands on an uncommitted broker-killing script (bash -n / -o noexec, cat, grep) pass; running it does not
 //   2. extra_deny and allowed_tools
+//   2b. allow_push_protected: with the flag a plain push to main/master from the own repo root passes; force,
+//      --all/--mirror/--branches, wildcards, deletes, other repos/remotes, --no-verify and branch moves still deny
 //   3. the CLI hook process: stdin hook input -> permissionDecision deny; one log line per deny with worker
 //      and command; a broken config or input never blocks everything
 //   4. --print-channels: guardrails opt-in matrix, mcp_inherit default off
@@ -397,6 +399,83 @@ function extras() {
   expect(ev("Bash", { command: "git push --force" }, al)?.rule === "git-force-push", "built-in rules still apply to allowed tools");
 }
 
+// ── 2b. allow_push_protected (core 8a52e2e, cb-2026-12-02-dx-orch-push-main-allow) ──
+// Per-entry guardrails.allow_push_protected lifts only the main/master destination denials of git-push-protected
+// for a plain push from the entry's own repo root to one of its named remotes. Every other rule still denies,
+// and without the flag (or with a non-boolean value) nothing changes.
+function allowPushProtected() {
+  console.log("\n[2b] allow_push_protected: plain push to main from the own repo only");
+  const on = { root: work, worker: "dx-orch", allow_push_protected: true };
+  const off = { root: work, worker: "dx-orch" };
+  const bash = (command, cfg, cwd = work) => evaluate({ tool_name: "Bash", tool_input: { command }, cwd }, cfg);
+  git(work, "remote", "add", "origin", other);
+  git(work, "checkout", "-q", "main");
+  const sha = git(work, "rev-parse", "--short", "HEAD");
+  try {
+    const allowed = ["git push origin main", `git push origin ${sha}:main`, "git push origin HEAD:refs/heads/main", "git push origin HEAD:main",
+      "git push -u origin main", "git push origin master", "git push", "git push origin HEAD", `cd ${work} && git push origin main`, `git -C ${work} push origin main`];
+    for (const c of allowed) { const d = bash(c, on); expect(d === null, `ALLOW with flag: ${c.replace(work, "<root>")}`, JSON.stringify(d)); }
+    for (const c of ["git push origin main", `git push origin ${sha}:main`, "git push origin HEAD:refs/heads/main", "git push"]) {
+      const d = bash(c, off); expect(d?.rule === "git-push-protected", `DENY git-push-protected without flag: ${c}`, JSON.stringify(d));
+    }
+    for (const v of ["true", 1, "1"]) {
+      const d = bash("git push origin main", { ...off, allow_push_protected: v });
+      expect(d?.rule === "git-push-protected", `non-boolean allow_push_protected=${JSON.stringify(v)} does not enable it`, JSON.stringify(d));
+    }
+    const denied = [
+      ["git push -f origin main", "git-force-push"], ["git push --force origin main", "git-force-push"],
+      ["git push --force-with-lease origin main", "git-force-push"], ["git push origin +main", "git-force-push"],
+      ["git push -f", "git-force-push"], ["git push origin +HEAD:main", "git-force-push"],
+      ["git push --all origin", "git-push-protected"], ["git push --mirror origin", "git-push-protected"],
+      ["git push --branches origin", "git-push-protected"], ["git push origin 'refs/heads/*:refs/heads/*'", "git-push-protected"],
+      ["git push origin '*:*'", "git-push-protected"],
+      ["git push --no-verify origin main", "git-no-verify"],
+      ["git push origin :main", "git-push-protected"], ["git push origin :refs/heads/main", "git-push-protected"],
+      ["git push --delete origin main", "git-push-protected"], ["git push -d origin main", "git-push-protected"],
+      [`git push ${other} main`, "git-push-protected"], ["git push https://example.com/x.git main", "git-push-protected"],
+      ["git push nosuchremote main", "git-push-protected"],
+      [`git -C ${other} push origin main`, "git-push-protected"], [`cd ${other} && git push origin main`, "git-push-protected"],
+      [`git --git-dir=${other}/.git push origin main`, "git-push-protected"],
+      [`git -c remote.origin.url=${other} push origin main`, "git-push-protected"],
+      [`GIT_DIR=${other}/.git git push origin main`, "git-push-protected"],
+      ["git update-ref -d refs/heads/main", "git-branch-protected"], ["git branch -D main", "git-branch-protected"],
+      ["git branch -f main HEAD~1", "git-branch-protected"],
+      ["cat ~/.ssh/id_rsa", "secret-read"],
+    ];
+    for (const [c, rule] of denied) {
+      const d = bash(c, on);
+      expect(d?.rule === rule, `DENY ${rule} with flag: ${c.replaceAll(other, "<other-repo>").replace(sha, "<sha>")}`, JSON.stringify(d));
+    }
+    const d = bash("git push origin main", on, other);
+    expect(d?.rule === "git-push-protected", "DENY with flag: plain push run with cwd in another repo", JSON.stringify(d));
+    // the flag changes nothing for a push of the worker's own branch
+    git(work, "checkout", "-q", "worker/core");
+    expect(bash("git push -u origin worker/core", on) === null && bash("git push -u origin worker/core", off) === null, "feature-branch push allowed with and without the flag");
+    expect(bash("git push", on) === null, "bare git push on the worker branch still allowed with the flag");
+  } finally {
+    try { git(work, "checkout", "-q", "worker/core"); } catch {}
+    git(work, "remote", "remove", "origin");
+  }
+
+  // the CLI hook process reads the flag from --cfg-b64 (what the watchdog writes)
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
+  const log = join(dir, "deny2b.log");
+  git(work, "remote", "add", "origin", other); git(work, "checkout", "-q", "main");
+  try {
+    const run = (cfg, command) => spawnSync(process.execPath, [HOOK, "--cfg-b64", b64({ ...cfg, log })],
+      { input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, cwd: work }), encoding: "utf8" });
+    let r = run(on, "git push origin main");
+    expect(r.status === 0 && r.stdout === "", "hook process --cfg-b64 {allow_push_protected:true}: git push origin main allowed", r.stdout + r.stderr);
+    r = run(off, "git push origin main");
+    expect(/"deny"/.test(r.stdout) && /git-push-protected/.test(r.stdout), "hook process without the flag: git push origin main denied", r.stdout + r.stderr);
+    r = run(on, "git push --force origin main");
+    expect(/"deny"/.test(r.stdout) && /git-force-push/.test(r.stdout), "hook process with the flag: git push --force origin main denied", r.stdout + r.stderr);
+  } finally {
+    try { git(work, "checkout", "-q", "worker/core"); } catch {}
+    git(work, "remote", "remove", "origin");
+  }
+}
+
 // ── 3. the CLI hook process ───────────────────────────────────────────────────
 function hookProcess() {
   console.log("\n[3] hook process (the CLI command hook)");
@@ -689,7 +768,7 @@ async function sdkHookInvalid() {
 // ── broker + watchdog plumbing ────────────────────────────────────────────────
 const stubBin = join(dir, "stub-watchdog");
 writeFileSync(stubBin, `#!/usr/bin/env bash
-env | grep -E '^(WATCHDOG_ALLOWED_TOOLS|WATCHDOG_DISALLOWED_TOOLS|WATCHDOG_GUARDRAILS_EXTRA_DENY|WATCHDOG_GUARDRAIL_NAMESPACES|WATCHDOG_MCP_INHERIT)=' > "$GR_DUMPS/$1.env.tmp"
+env | grep -E '^(WATCHDOG_ALLOWED_TOOLS|WATCHDOG_DISALLOWED_TOOLS|WATCHDOG_GUARDRAILS_EXTRA_DENY|WATCHDOG_GUARDRAIL_NAMESPACES|WATCHDOG_MCP_INHERIT|WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED)=' > "$GR_DUMPS/$1.env.tmp"
 mv "$GR_DUMPS/$1.env.tmp" "$GR_DUMPS/$1.env"
 `);
 chmodSync(stubBin, 0o755);
@@ -698,6 +777,8 @@ const config = [
     guardrails: { extra_deny: ["npm publish", { pattern: "prod", tool: "mcp__tally__.*" }] } },
   { name: "w-plain", ns: "grx", args: ["w-plain"] },
   { name: "w-bad", ns: "grx", args: ["w-bad"], allowed_tools: "Read", guardrails: { extra_deny: [42] } },
+  { name: "w-push", ns: "grx", args: ["w-push"], guardrails: { allow_push_protected: true } },
+  { name: "w-push-str", ns: "grx", args: ["w-push-str"], guardrails: { allow_push_protected: "true" } },
 ];
 const configPath = join(dir, "workers.json");
 writeFileSync(configPath, JSON.stringify(config, null, 2));
@@ -707,7 +788,7 @@ async function startBroker() {
   const h = await startScratchBroker({ root: ROOT, onData: d => { brokerLog += d; },
     env: (port) => cleanEnv({ PORT: String(port), DB_PATH: join(dir, "broker.db"), SHARED_SECRET: SECRET, ADMIN_SECRET: `${SECRET}-a`,
       WATCHDOG_BIN: stubBin, WORKERS_CONFIG: configPath, WORKERS_LOG_DIR: join(dir, "logs"), WORKERS_TMUX_SESSION: "", PRUNE_EXEMPT: "",
-      GR_DUMPS: dumps, WATCHDOG_ALLOWED_TOOLS: '["Leaked"]', WATCHDOG_GUARDRAILS_EXTRA_DENY: '["leaked"]',
+      GR_DUMPS: dumps, WATCHDOG_ALLOWED_TOOLS: '["Leaked"]', WATCHDOG_GUARDRAILS_EXTRA_DENY: '["leaked"]', WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED: "1",
       WATCHDOG_GUARDRAIL_NAMESPACES: "grx", WATCHDOG_MCP_INHERIT: "1" }) });
   broker = h.proc;
   BASE = h.base;
@@ -759,6 +840,7 @@ printf '%s\\n' "$@" > "$FAKE_ARGV"
 S=""; M=""; prev=""
 for a in "$@"; do case "$prev" in --settings) S="$a" ;; --mcp-config) M="$a" ;; esac; prev="$a"; done
 [[ -n "$M" ]] && cp "$M" "$FAKE_MCP"
+[[ -n "$S" ]] && cp "$S" "$FAKE_SETTINGS"
 if [[ -n "$S" ]]; then
   CMD=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).hooks.PreToolUse[0].hooks[0].command)' "$S")
   printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push --force origin main"},"cwd":"%s"}' "$PWD" | sh -c "$CMD" > "$FAKE_DENY"
@@ -788,16 +870,16 @@ let sn = 0;
 async function session(env = {}, args = []) {
   const id = `${NS}-${++sn}`;
   await send(INBOX, "orchestrator", { type: "task", task_id: id, from: "orchestrator", to: "core", subject: `s ${id}`, body: "b" });
-  for (const n of ["argv", "mcp", "deny", "allow"]) rmSync(f(n), { force: true });
+  for (const n of ["argv", "mcp", "deny", "allow", "settings"]) rmSync(f(n), { force: true });
   const res = wd(["core", "--work-dir", work, "--inbox-channel", INBOX, "--once", ...args], {
     BROKER_URL: BASE, BROKER_SECRET: SECRET, CLAUDE_BIN: fake, CLAUDE_CONFIG_DIR: claudeHome, WATCHDOG_JITTER_MAX: "0", WATCHDOG_STREAM_JSON: "0",
     WATCHDOG_HEARTBEAT_INTERVAL: "1", FOLLOWUP_MAX: "0", CLAUDE_MODEL: "claude-test", WATCHDOG_RUNNER: fakeRunner,
-    FAKE_ARGV: f("argv"), FAKE_MCP: f("mcp"), FAKE_DENY: f("deny"), FAKE_ALLOW: f("allow"), FAKE_STATUS: STATUS,
+    FAKE_ARGV: f("argv"), FAKE_MCP: f("mcp"), FAKE_DENY: f("deny"), FAKE_ALLOW: f("allow"), FAKE_SETTINGS: f("settings"), FAKE_STATUS: STATUS,
     FAKE_RESULT: JSON.stringify({ type: "result", task_id: id, from: "core", to: "orchestrator", subject: `s ${id}`, summary: "PASS — done" }),
     ...env });
   const last = await mcp("read_last", { channel: TELEMETRY, n: 1 });
   let beat = null; try { beat = JSON.parse(last.slice(last.indexOf("{"))); } catch {}
-  return { log: (res.stdout || "") + (res.stderr || ""), argv: read(f("argv")).split("\n").filter(Boolean), mcpCfg: read(f("mcp")), deny: read(f("deny")), allow: read(f("allow")), beat };
+  return { log: (res.stdout || "") + (res.stderr || ""), argv: read(f("argv")).split("\n").filter(Boolean), mcpCfg: read(f("mcp")), deny: read(f("deny")), allow: read(f("allow")), settings: read(f("settings")), beat };
 }
 
 async function cliSessions() {
@@ -834,6 +916,15 @@ async function cliSessions() {
   expect(/\[watchdog:core\] guardrail \S+ DENY worker=core rule=extra-deny tool=Bash cmd=npm publish/.test(s.log), "every deny is logged", s.log.slice(-1500));
   expect(/guardrails: on \(WATCHDOG_GUARDRAIL_NAMESPACES/.test(s.log), "startup log names the guardrail switch", s.log.slice(0, 1200));
   expect(s.beat?.context?.guardrail_denies === 2, "session-end heartbeat: context.guardrail_denies = 2", JSON.stringify(s.beat));
+
+  // allow_push_protected: the watchdog writes it into the hook cfg (--cfg-b64) only when the env is "1"
+  const hookCfg = (st) => { try { const c = JSON.parse(st.settings).hooks.PreToolUse[0].hooks[0].command; const m = c.match(/--cfg-b64'? '([^']+)'/);
+    return JSON.parse(Buffer.from(m[1], "base64").toString("utf8")); } catch { return null; } };
+  expect(s.settings && hookCfg(s) && !("allow_push_protected" in hookCfg(s)), "WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED unset: hook cfg has no allow_push_protected", s.settings);
+  s = await session({ WATCHDOG_GUARDRAIL_NAMESPACES: NS, WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED: "1", ROTATE_AT_TOKENS: "0" });
+  expect(hookCfg(s)?.allow_push_protected === true, "WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED=1: hook cfg (--cfg-b64) carries allow_push_protected: true", s.settings + "\n" + s.log.slice(-800));
+  s = await session({ WATCHDOG_GUARDRAIL_NAMESPACES: NS, WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED: "true", ROTATE_AT_TOKENS: "0" });
+  expect(hookCfg(s) && !("allow_push_protected" in hookCfg(s)), "WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED=true (not 1): no allow_push_protected", s.settings);
 
   s = await session({ WATCHDOG_GUARDRAILS: "1", WATCHDOG_ALLOWED_TOOLS: "Read,Bash" });
   expect(!s.argv.includes("--allowedTools") && /WARN: WATCHDOG_allowedTools is not a JSON array/.test(s.log), "an invalid tool list is ignored with a warning", s.log.slice(-1200));
@@ -900,9 +991,17 @@ async function startWorkerEnv() {
   r = await rest("POST", "/workers/w-plain/start", {});
   e = await readDump("w-plain");
   expect(!e.WATCHDOG_ALLOWED_TOOLS && !e.WATCHDOG_GUARDRAILS_EXTRA_DENY && !e.WATCHDOG_DISALLOWED_TOOLS, "entry without lists: keys empty, the broker env's values do not leak", JSON.stringify(e));
+  expect(e.WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED === "", "entry without allow_push_protected: env empty, the broker env's \"1\" does not leak", JSON.stringify(e));
   r = await rest("POST", "/workers/w-bad/start", {});
   e = await readDump("w-bad");
   expect(!e.WATCHDOG_ALLOWED_TOOLS && !e.WATCHDOG_GUARDRAILS_EXTRA_DENY, "invalid lists are dropped", JSON.stringify(e));
+  r = await rest("POST", "/workers/w-push/start", {});
+  e = await readDump("w-push");
+  expect(r.status === 200 && e.WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED === "1", "guardrails.allow_push_protected: true → WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED=1", JSON.stringify({ r, e }));
+  r = await rest("POST", "/workers/w-push-str/start", {});
+  e = await readDump("w-push-str");
+  expect(e.WATCHDOG_GUARDRAILS_ALLOW_PUSH_PROTECTED === "", "allow_push_protected: \"true\" (string) → env empty", JSON.stringify(e));
+  expect(/w-push-str": guardrails.allow_push_protected must be a boolean/.test(brokerLog), "…with a broker warning", brokerLog.slice(-1200));
   expect(/w-bad": allowed_tools must be a non-empty array/.test(brokerLog) && /w-bad": guardrails.extra_deny must be/.test(brokerLog), "…with a broker warning", brokerLog.slice(-1200));
 }
 
@@ -938,6 +1037,7 @@ async function main() {
   tmpWorktree();
   await brokerRules();
   extras();
+  allowPushProtected();
   hookProcess();
   writeConfinement();
   await bypassForms();
