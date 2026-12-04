@@ -89,7 +89,7 @@ Schemas are stored in SQLite and hot-reloaded — no restart needed.
 
 ### Protocol v3 tools
 
-Eight tools added in v3 (`V3_TOOLS`, `lib/profiles.js:60`). They are **hidden from connections that send no
+Eleven tools added in v3 (`V3_TOOLS`, `lib/profiles.js:66`). They are **hidden from connections that send no
 `role`** (the pre-v3 34-tool list) and visible with a `?role=` or `role=admin`. Design and errors:
 [protocol-v3.md](protocol-v3.md).
 
@@ -103,13 +103,16 @@ Eight tools added in v3 (`V3_TOOLS`, `lib/profiles.js:60`). They are **hidden fr
 | `post_result` | Post a `type: result` to `<ns>-status`; fills `type`/`from`/`to` and the task's `subject`. |
 | `ask` | Post a `type: question` to `<ns>-status`; the task shows `blocked` until answered. |
 | `post_note` | Post a `finding` / `decision` / `resolved` to `<ns>-notes`. |
+| `post_plan` | Post a `type: plan` to `<ns>-status` for a task that requires one (plan gate), then exit; the plan decision on the worker's inbox relaunches it. |
+| `decide_plan` | Answer a task's latest plan: `approve`, `amend` (needs notes or amendments) or `reject` (orchestrator). Lands on the worker's inbox. |
+| `delete_namespace` | **Admin only** (in no role profile). Remove an unused namespace: its manifest, adoption row, cursors, channel schemas and verifications; messages are kept unless `purge_messages`. Refused (409) when `WORKERS_CONFIG` still has an entry for it or it has recent messages, unless `force`. `dry_run` reports and writes nothing; a real delete needs `admin_token` = the broker's `ADMIN_SECRET`. |
 
 ### Connection identity: `/mcp?role=&ns=&as=`
 
 The MCP URL may carry `role` (`worker`, `reviewer`, `orchestrator`, `admin`), `ns` and `as`
 (`[A-Za-z0-9_.-]{1,64}`; defaults for `ns` and `sender`/`from` on the typed tools). A role limits
-`tools/list` to its profile and refuses calls outside it (measured: worker/reviewer 19 tools, orchestrator
-29, admin 42; no `role` = the 34-tool pre-v3 list, whatever `ns`/`as` say). A bad value is a `400` with
+`tools/list` to its profile and refuses calls outside it (measured: worker/reviewer 20 tools, orchestrator
+32, admin 45; no `role` = the 34-tool pre-v3 list, whatever `ns`/`as` say). A bad value is a `400` with
 JSON-RPC `-32602`. Profiles and sizes: [protocol-v3.md](protocol-v3.md#role-profiles).
 
 ### Worker supervision (opt-in)
