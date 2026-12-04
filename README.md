@@ -22,11 +22,12 @@ heartbeats, schema-validated protocols, guardrail hooks, and a live dashboard.
 
 ## Where it runs
 
-This is the public cut of the broker I run my own companies on. Since May 2026 it has coordinated
-**161 Claude Code sessions across 15 projects** (product engineering plus a marketing team). From
-June to October 2026 it carried **1,117 dispatched tasks, 375 code reviews by reviewer agents and
-154 questions escalated to a human** for a decision. Every incident in that period became a guard
-and a regression test, which is why the repo ships with 40+ test suites. One example: a worker
+This is the public cut of the broker I run my own companies on. It has been in daily use since
+May 2026 and, as of December 2026, coordinates **202 Claude Code sessions across 17 projects**
+(product engineering plus a marketing team). In November 2026 alone it carried **more than 2,300
+dispatched tasks, about 600 code reviews by reviewer agents and 231 questions escalated to a
+human** for a decision. Every incident became a guard and a regression test, which is why the
+repo ships with 55 test suites. One example: a worker
 session once ran `pkill` against the broker it was talking through and restarted it on the wrong
 port, an 18-minute outage. That is now a denied command in [`hooks/guardrails.mjs`](hooks/guardrails.mjs)
 and a case in `test-guardrail-hooks.js`.
@@ -74,7 +75,9 @@ worked examples.
   anything else for a human.
 - **Durability and recovery.** Server-side cursors per (worker, channel) mean a replacement
   session resumes exactly where the last one stopped; a handoff status rewinds the cursor so the
-  task is seen again; the watchdog relaunches on silent exit, timeout or crash.
+  task is seen again; the watchdog relaunches on silent exit, timeout or crash, flags a stalled
+  session, and when the account hits a usage limit it waits for the stated reset time instead of
+  relaunching every few minutes.
 - **Verification.** A result's `required_checks` can be re-run by an independent verifier process
   holding its own token; the broker stores the verdict next to the result.
 - **Cost governance.** Heartbeats carry context size and model usage; the runner writes a
@@ -130,7 +133,7 @@ npm start
 You should see:
 
 ```
-[claude-broker] v2.3.0 listening on :8080  auth:on  prune:48h  exempt:[]
+[claude-broker] v2.4.0 listening on :8080  auth:on  prune:48h  exempt:[]
 [claude-broker] dashboard: http://localhost:8080/dashboard
 ```
 
@@ -173,8 +176,9 @@ list_channels     — see active channels and message counts
 purge_channel     — clear a channel
 ```
 
-That's the core. There are ~30 tools in total — messaging, results, schemas, capabilities,
-heartbeats, and worker supervision. See **[docs/API.md](docs/API.md)** for the full reference.
+That's the core. A plain connection sees 34 tools — messaging, results, schemas, capabilities,
+heartbeats, the task ledger and worker supervision — and a connection with a `?role=` adds the
+typed protocol v3 tools described below. See **[docs/API.md](docs/API.md)** for the full reference.
 
 ## The dashboard
 
@@ -224,9 +228,18 @@ maintenance team (orchestrator, core, protocol-qa, reviewer, judge, retro) lives
 
 The broker can supervise long-running agent processes via `start_worker` / `stop_worker` /
 `list_workers`, driven by a `WORKERS_CONFIG` file (see [`workers.example.json`](workers.example.json))
-and an external supervisor script you provide (`WATCHDOG_BIN`). This is an advanced,
-opt-in subsystem — it stays dormant unless you configure it. See
-**[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#worker-supervision)**.
+and a supervisor script (`WATCHDOG_BIN`). The repo ships one, [`watchdog.sh`](watchdog.sh): it
+polls a worker's inbox, launches a Claude Code session when work arrives, posts heartbeats, and
+relaunches after a crash, timeout or context rotation. `npm run setup` wires it up; you can point
+`WATCHDOG_BIN` at your own script instead. This is an advanced, opt-in subsystem — it stays
+dormant unless you configure it. See **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#worker-supervision)**.
+
+## Operations
+
+- `GET /metrics` (bearer) — per-tool call counts, error counts and p50/p95/p99 timings, long-poll
+  stats and per-caller call counts since start.
+- [`runner/backup-db.sh`](runner/backup-db.sh) — a consistent nightly backup of the live SQLite
+  file, with a launchd example; see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#6-backups).
 
 ## Configuration
 
@@ -245,7 +258,7 @@ All configuration is via environment variables (or `.env`). The full list, with 
 ## Testing
 
 ```bash
-npm test          # spins up a scratch broker on a temp DB and runs every suite (40+)
+npm test          # spins up a scratch broker on a temp DB and runs every suite (55)
 ```
 
 The runner (`run-tests.js`) never touches your live `broker.db`.
@@ -253,6 +266,8 @@ The runner (`run-tests.js`) never touches your live `broker.db`.
 ## Documentation
 
 - **[docs/API.md](docs/API.md)** — every MCP tool and HTTP endpoint
+- **[docs/protocol-v3.md](docs/protocol-v3.md)** — namespaces, roles, typed envelopes, plan gate, guardrails, verified checks
+- **[docs/protocol-v2.md](docs/protocol-v2.md)** — the original envelope protocol, still supported
 - **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** — production deployment, TLS, systemd/launchd, backups
 - **[docs/SECURITY.md](docs/SECURITY.md)** — auth model, threat model, hardening checklist
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — how to contribute
