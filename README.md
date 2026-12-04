@@ -39,22 +39,28 @@ worked examples.
 ## Architecture
 
 ```
-            ┌────────────────────────┐   ?role=orchestrator&ns=cb
-            │ orchestrator (Claude   │ ──────────────┐
-            │ Code, interactive)     │               │
-            └────────────────────────┘               ▼
-                                            ┌──────────────────────────────┐
-  ?role=worker&ns=cb&as=core                │  claude-broker  (server.js)  │
+            ┌────────────────────────┐  ?role=orchestrator&ns=cb
+            │ orchestrator (Claude   │ ─────────────────────┐
+            │ Code, interactive)     │                      │
+            └────────────────────────┘                      ▼
+                                             ┌──────────────────────────────┐
+  ?role=worker&ns=cb&as=core                 │  claude-broker  (server.js)  │
  ┌──────────────┐  dispatch_task / result    │  MCP over Streamable HTTP    │
  │ worker: core │ ◄────────────────────────► │  Ajv schemas + manifests     │
  └──────────────┘                            │  SQLite (WAL) + cursors      │
  ┌──────────────┐  APPROVE / ADVISE / BLOCK  │  long-poll, task ledger      │
  │ reviewer     │ ◄────────────────────────► │  REST + dashboard            │
- └──────────────┘                            └──────────────┬───────────────┘
- ┌──────────────┐  held questions, findings                  │
- │ judge / retro│ ◄──────────────────────────────────────────┘
- └──────────────┘          ▲
-        watchdog.sh / runner/ ─ launches, heartbeats, rotates and relaunches each session
+ └──────────────┘                            └──────┬───────────────┬───────┘
+ ┌──────────────┐  held questions, findings         │               ▲ verdicts over REST,
+ │ judge / retro│ ◄─────────────────────────────────┘               │ own token
+ └──────────────┘                                        ┌──────────┴─────────┐
+        ▲                                                │ verifier           │
+        │                                                │ verify-result.mjs  │
+        │                                                └──────────┬─────────┘
+        │                                                           ▼
+        │                                     re-runs the dispatch's checks[] at the
+        │                                     result's commit, in a scratch git worktree
+ watchdog.sh / runner/ ─ launches, heartbeats, rotates and relaunches each session
 ```
 
 - **Channels and namespaces.** Every project gets a namespace prefix (`cb-`, `pg-`, …) with an
@@ -78,8 +84,10 @@ worked examples.
   task is seen again; the watchdog relaunches on silent exit, timeout or crash, flags a stalled
   session, and when the account hits a usage limit it waits for the stated reset time instead of
   relaunching every few minutes.
-- **Verification.** A result's `required_checks` can be re-run by an independent verifier process
-  holding its own token; the broker stores the verdict next to the result.
+- **Verification.** A result's checks can be re-run by an independent verifier process
+  ([`verify-result.mjs`](verify-result.mjs)) holding its own token: it runs the commands from the
+  orchestrator's dispatch, never ones from the result, and the broker stores the verdict next to
+  the result.
 - **Cost governance.** Heartbeats carry context size and model usage; the runner writes a
   per-task usage ledger, and an hourly spend patrol posts a finding (and at 10x an escalation
   question to the orchestrator) when a namespace's spend jumps against its 7-day baseline.
