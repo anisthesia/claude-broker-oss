@@ -94,13 +94,14 @@ v2 tools (34) — what a session sees with no `?role=` (byte-identical to pre-v3
 `sprint_summary`, `sprint_file_conflicts`, `open_questions`, `get_task_ledger`,
 `register_worker`, `deregister_worker`.
 
-v3 tools (7) — only visible with `?role=`: `get_message` (one message or one field by path),
+v3 tools (11) — only visible with `?role=`: `get_message` (one message or one field by path),
 `register_namespace`, `get_namespace` (manifests), `dispatch_task`, `post_result`, `ask`,
-`post_note` (typed envelopes built and validated server-side).
+`post_note` (typed envelopes built and validated server-side), `post_plan`, `decide_plan` (plan
+gate), and the admin-only `adopt_namespace`, `delete_namespace` (in no role profile).
 
 Connection identity: `/mcp?role=<worker|reviewer|orchestrator|admin>&ns=<ns>&as=<name>`. A role
 shows only that profile's tools (`lib/profiles.js`, built from measured usage); `admin` sees all
-41; no role = the 34 v2 tools regardless of `ns`/`as`. The watchdog sends `?ns=&as=` and adds
+45; no role = the 34 v2 tools regardless of `ns`/`as`. The watchdog sends `?ns=&as=` and adds
 `role=` only for namespaces opted in via `WATCHDOG_ROLE_NAMESPACES` (or `WATCHDOG_ROLE_URL=1`).
 
 REST: `GET /health`, `GET /inbox` (optional `wait_ms` long-poll), `POST /inbox/batch`,

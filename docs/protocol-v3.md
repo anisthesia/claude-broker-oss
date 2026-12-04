@@ -476,7 +476,7 @@ http://localhost:8080/mcp?role=<worker|reviewer|orchestrator|admin>&ns=<ns>&as=<
 
 **No `role` means no identity.** `?ns=&as=` alone, or no query at all, gets the pre-v3 list: 34 tools,
 byte-identical to the 5065c86 broker's `tools/list`; the eleven v3 tools are hidden
-(`lib/profiles.js:1-4`, `V3_TOOLS` at `lib/profiles.js:60`; pinned by `test-role-profiles.js`). That is
+(`lib/profiles.js:1-4`, `V3_TOOLS` at `lib/profiles.js:66`; pinned by `test-role-profiles.js`). That is
 why the watchdog sends no `role=` until a namespace is adopted. `ns` and `as` become the defaults for
 `ns` and `sender`/`from` on the typed tools once a role is given (without `as` the `sender` argument
 stays required). A bad value is a `400` with JSON-RPC `-32602`: `Invalid MCP URL: unknown role 'x' —
@@ -545,7 +545,7 @@ The profile is data in `lib/profiles.js`. Rules the suite pins (`test-role-profi
   `get_channel_schema` and `register_capability` **are** in the worker profile, because workers
   measurably call them (`lib/profiles.js:11-15`). `dispatch_task` is orchestrator-only; only the
   orchestrator can start or stop workers.
-- **Short descriptions** for profiled tools (`BRIEF`, `lib/profiles.js:35`), no `title`/`$schema`/default
+- **Short descriptions** for profiled tools (`BRIEF`, `lib/profiles.js:40`), no `title`/`$schema`/default
   `execution` boilerplate, and no description that names a tool outside the profile. Parameters are
   unchanged, except `exclude_self` below.
 - **`exclude_self` (role connections only).** `has_messages(..., exclude_self=true)` does not count the
